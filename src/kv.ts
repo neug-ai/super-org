@@ -62,7 +62,7 @@ export const KV = {
     check: family<ProjectCheck>('project-check:'),
     trackingClock: family<ProjectClockCursor>('tracking-clock:'),
     morningProgressClock: family<ProjectClockCursor>('morning-progress-clock:'),
-    nextPlanClock: family<ProjectClockCursor>('next-plan-clock:'),
+    eveningProgressClock: family<ProjectClockCursor>('evening-progress-clock:'),
     trackingLast: family<string>('tracking-last:'),
     trackingReminder: family<TrackingReminder>('tracking-reminder:'),
     remoteFact: family<RepositoryFact & { projectId: string; taskId: string }>('project-remote-fact:'),

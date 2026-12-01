@@ -7,15 +7,15 @@ import type { ProjectChannels } from './project-channels.ts'
 import type { ProjectEvents } from './project-events.ts'
 import { isProjectAgent } from './project-member.ts'
 import { taskReference } from './project-task-context.ts'
-import { effectiveProgress, Projects, type Project, type ProjectDetail } from './projects.ts'
+import { effectiveProgress, Projects, type Project, type ProjectDetail, type TaskProgress } from './projects.ts'
 import type { Store } from './store.ts'
-import { adjacentWorkday, projectDate, trackingSlots } from './tracking-schedule.ts'
+import { previousWorkday, projectDate, trackingSlots } from './tracking-schedule.ts'
 
 const source = 'tracking'
 const Due = z.strictObject({ date: z.iso.date() })
 const definitions = {
   morning: dailyEvent('tracking.daily.digest.due', '按成员汇总上一工作日已记录的进展与卡点。'),
-  evening: dailyEvent('tracking.daily.plan.due', '提醒尚未登记下一工作日计划的任务负责人。'),
+  evening: dailyEvent('tracking.daily.update.due', '提醒尚未更新当天完成情况的任务负责人。'),
 } as const
 type Slot = keyof typeof definitions
 
@@ -24,13 +24,31 @@ function dailyEvent(type: string, description: string): ProjectEventDefinition {
     documentation: 'docs/events/task-tracking.zh-CN.md' }
 }
 
-const cursors = { morning: KV.projects.morningProgressClock, evening: KV.projects.nextPlanClock }
+const cursors = { morning: KV.projects.morningProgressClock, evening: KV.projects.eveningProgressClock }
 const schedule = (project: Project, slot: Slot) => {
   const daily = project.dailyProgress
   const at = daily?.[slot]
   if (project.status === 'active' && daily && at) return { timeZone: daily.timeZone, times: [at] }
 }
-const open = (status: string) => status !== 'done' && status !== 'cancelled'
+const subject = (entry: TaskProgress) => entry.reportedFor ?? entry.actorId
+const workdayTasks = (project: ProjectDetail, date: string) => {
+  const { timeZone } = project.dailyProgress!
+  return project.tasks.filter(task => task.status !== 'cancelled' && projectDate(timeZone, Date.parse(task.createdAt)) <= date &&
+    (task.status !== 'done' || !!task.completedAt && projectDate(timeZone, Date.parse(task.completedAt)) >= date))
+}
+const dailyReports = (project: ProjectDetail, date: string) => {
+  const { timeZone } = project.dailyProgress!
+  return project.tasks.flatMap(task => {
+    const originalDates = new Map<string, string>()
+    for (const entry of task.progress ?? []) {
+      const original = entry.corrects && originalDates.get(entry.corrects)
+      originalDates.set(entry.id, original || entry.at)
+    }
+    return effectiveProgress(task.progress)
+      .filter(entry => (entry.summary || entry.blocker) && projectDate(timeZone, Date.parse(originalDates.get(entry.id)!)) === date)
+      .map(entry => ({ task, entry }))
+  })
+}
 const brief = (text: string) => {
   const line = text.replace(/\s+/g, ' ').trim()
   return line.length > 150 ? line.slice(0, 147) + '…' : line
@@ -45,7 +63,7 @@ interface Host {
   now: () => number
 }
 
-/** Sends project digests and next-workday prompts from the same records as progress tracking. */
+/** Sends project digests and end-of-day reminders from the same records as progress tracking. */
 export class DailyProgress {
   private readonly projects: Projects
   private readonly clocks: ProjectClock[]
@@ -84,10 +102,9 @@ export class DailyProgress {
   }
 
   private waiting(project: ProjectDetail, date: string) {
-    const planned = new Set(project.tasks.flatMap(task => effectiveProgress(task.progress))
-      .flatMap(entry => entry.nextPlan?.date === date ? [entry.nextPlan.memberId] : []))
-    return project.members.filter(member => !isProjectAgent(member) && !planned.has(member.id) &&
-      project.tasks.some(task => task.ownerId === member.id && open(task.status)))
+    const reported = new Set(dailyReports(project, date).filter(({ entry }) => entry.source !== 'agent').map(({ entry }) => subject(entry)))
+    const owners = new Set(workdayTasks(project, date).map(task => task.ownerId))
+    return project.members.filter(member => !isProjectAgent(member) && owners.has(member.id) && !reported.has(member.id))
   }
 
   coversScheduledFollowUp(project: ProjectDetail, memberId: string, now: number): boolean {
@@ -99,22 +116,20 @@ export class DailyProgress {
     const overlap = 30 * 60_000
     const slot = now - latest <= overlap ? latest : next - now <= overlap ? next : undefined
     return slot !== undefined && slot >= cursor.since && projectDate(evening.timeZone, slot) === date
-      && this.waiting(project, adjacentWorkday(date, 1)).some(member => member.id === memberId)
+      && this.waiting(project, date).some(member => member.id === memberId)
   }
 
   private digest(project: ProjectDetail, date: string): string[] {
-    const { timeZone } = project.dailyProgress!
-    const updates = project.tasks.flatMap(task => effectiveProgress(task.progress)
-      .filter(entry => (entry.summary || entry.blocker) && projectDate(timeZone, Date.parse(entry.at)) === date)
-      .map(entry => ({ task, entry })))
+    const updates = dailyReports(project, date)
+    const owners = new Set(workdayTasks(project, date).map(task => task.ownerId))
     const members = project.members.flatMap(member => {
-      const lines = updates.filter(({ entry }) => entry.actorId === member.id)
-      if (!lines.length && !project.tasks.some(task => task.ownerId === member.id && open(task.status))) return []
+      const lines = updates.filter(({ entry }) => subject(entry) === member.id)
+      if (!lines.length && !owners.has(member.id)) return []
       if (!lines.length) return [`${brief(member.name)} · 未记录进展`]
       return [`${brief(member.name)} · ${lines.length} 条`, ...lines.map(({ task, entry }) =>
         `  - ${brief(task.title)} ${taskReference(task.id)} · ${brief(entry.summary)}${entry.blocker ? ` · 卡点 ${brief(entry.blocker)}` : ''}`)]
     })
-    const other = updates.filter(({ entry }) => !project.members.some(member => member.id === entry.actorId))
+    const other = updates.filter(({ entry }) => !project.members.some(member => member.id === subject(entry)))
       .map(({ task, entry }) => `${brief(entry.author)} · ${brief(task.title)} ${taskReference(task.id)} · ${brief(entry.summary)}${entry.blocker ? ` · 卡点 ${brief(entry.blocker)}` : ''}`)
     const heading = `「${project.name}」${date} 进展汇总`
     const messages = [heading]
@@ -137,24 +152,23 @@ export class DailyProgress {
     if (slot === 'morning') {
       const channel = this.host.channels.forNotice(project)
       if (!channel) return { status: 'ignored', reason: '项目尚未绑定可用群聊。' }
-      this.digest(project, adjacentWorkday(date, -1)).forEach((text, index) =>
+      this.digest(project, previousWorkday(date)).forEach((text, index) =>
         notice({ id: key(event.id, String(index)), kind: 'notice', text, channel }))
       return { status: 'applied', reason: '已登记上一工作日进展汇总。' }
     }
-    const target = adjacentWorkday(date, 1)
     let count = 0
-    for (const member of this.waiting(project, target)) {
+    for (const member of this.waiting(project, date)) {
       const channel = this.host.channels.forNotice(project, member)
       if (!channel) continue
-      const addressed = { ...channel, address: { ...channel.address, dailyPlanMemberId: member.id } }
-      const tasks = project.tasks.filter(task => task.ownerId === member.id && open(task.status))
+      const addressed = { ...channel, address: { ...channel.address, dailyUpdateMemberId: member.id } }
+      const tasks = workdayTasks(project, date).filter(task => task.ownerId === member.id)
       const refs = tasks.slice(0, 8).map(task => `${brief(task.title)} ${taskReference(task.id)}`).join('、')
       const extra = tasks.length > 8 ? ` 等 ${tasks.length} 项` : ''
       notice({ id: key(event.id, member.id), kind: 'notice', channel: addressed,
-        text: `「${project.name}」下一工作日计划 · ${target}\n请 ${brief(member.name)} 更新接下来要做什么、有什么卡点。\n关联任务：${refs}${extra}\n可回复机器人，也可在任务详情里登记计划。` })
+        text: `「${project.name}」当日完成情况 · ${date}\n请 ${brief(member.name)} 更新今天做了什么、还剩什么或卡在哪里。\n关联任务：${refs}${extra}\n可回复机器人，也可在任务详情里记录进展。` })
       count++
     }
-    return { status: 'applied', reason: count ? `已登记 ${count} 条下一工作日计划提醒。` : '没有需要提醒且可投递的成员。' }
+    return { status: 'applied', reason: count ? `已登记 ${count} 条当日进展提醒。` : '没有需要提醒且可投递的成员。' }
   }
 
   obsolete(message: OutboundMessage): boolean {
@@ -165,9 +179,9 @@ export class DailyProgress {
     if (slot !== 'morning' && slot !== 'evening') return false
     const event = this.host.events.get(source, eventId)
     const saved = this.host.store.get(KV.projects.project(projectId))
-    if (!event || !saved || !this.valid(saved, slot, event)) return true
-    const memberId = message.channel.address.dailyPlanMemberId
-    if (!memberId) return false
-    return !this.waiting(this.projects.detail(projectId), adjacentWorkday(Due.parse(event.data).date, 1)).some(member => member.id === memberId)
+    if (event?.type !== definitions[slot].type || !saved || !this.valid(saved, slot, event)) return true
+    const memberId = message.channel.address.dailyUpdateMemberId
+    if (!memberId) return slot === 'evening'
+    return !this.waiting(this.projects.detail(projectId), Due.parse(event.data).date).some(member => member.id === memberId)
   }
 }

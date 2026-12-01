@@ -69,8 +69,8 @@ export function projectDate(timeZone: string, at: number): string {
   return new Date(calendar(timeZone)(at).date).toISOString().slice(0, 10)
 }
 
-export function adjacentWorkday(date: string, direction: -1 | 1): string {
-  let cursor = Date.parse(date + 'T00:00:00Z') + direction * day
-  while (!weekday(cursor)) cursor += direction * day
+export function previousWorkday(date: string): string {
+  let cursor = Date.parse(date + 'T00:00:00Z') - day
+  while (!weekday(cursor)) cursor -= day
   return new Date(cursor).toISOString().slice(0, 10)
 }

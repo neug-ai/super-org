@@ -173,16 +173,13 @@ export class ProjectTools {
     this.register(operation('runtime.inspect', '读取真实运行能力、消息通道、格式支持、最近成功发送的实际格式和原生审批限制；不能修改权限或假装已查阅外部文档。', z.strictObject({}), context => ({
       summary: '已读取运行能力', data: host.capabilities(context.channel),
     })))
-    this.register(operation('progress.record', '追加成员报告或当前项目 Agent 实际完成的任务进展。可记录卡点、证据和本人上次报告的 corrects。等待依赖时也能记录准备工作。成员明确提供后续工作安排时写入 nextPlan，可单独记录。以成员明确给出的日期为准，省略时使用项目下一个工作日。计划和猜测不能填入已取得的进展。',
-      ProgressInput.safeExtend({ taskId: id }), (context, { taskId, ...input }) => {
-        if (input.nextPlan && (context.event || !context.actorId)) throw new ProjectError(403, '请由项目成员在群里提供计划，或在任务详情指定对应成员。')
-        return { summary: input.nextPlan ? '已保存工作安排。' : '已记录任务进展。',
-          data: this.projects.recordProgress(context.projectId, taskId, input, {
-            actorId: context.actorId, messageId: context.messageId, source: context.event && context.actorId ? 'agent' : context.channel.source,
-            ...(context.text && !context.event ? { original: context.text } : {}),
-          }),
-        }
-      }))
+    this.register(operation('progress.record', '追加成员报告或当前项目 Agent 实际完成的任务进展。成员明确说明当天暂无进展时，可记录这次更新及其实际卡点。可记录证据和本人上次报告的 corrects。等待依赖时也能记录准备工作。计划或猜测不能当成成果。',
+      ProgressInput.extend({ taskId: id }), (context, { taskId, ...input }) => ({
+        summary: '已记录任务进展。', data: this.projects.recordProgress(context.projectId, taskId, input, {
+          actorId: context.actorId, messageId: context.messageId, source: context.event && context.actorId ? 'agent' : context.channel.source,
+          ...(context.text && !context.event ? { original: context.text } : {}),
+        }),
+      })))
     this.register(operation('tracking.request', '成员明确要求检查并跟进任务进展时，发起指定任务的进展检查。只查状态直接回答；任务指代不清楚时追问。立即通知指定成员用 conversation.mention。只登记检查，不能承诺提醒已送达。',
       z.strictObject({ taskId: id, focus: z.string().trim().max(2000).default('') }), (context, { taskId, focus }) => {
         if (!host.tracking) throw new ProjectError(409, '进展跟进服务尚未启动。')

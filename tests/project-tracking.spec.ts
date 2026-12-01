@@ -352,9 +352,18 @@ it('uses the configured time zone across a weekend DST change and validates loca
   expect(TrackingSchedule.safeParse({ timeZone: 'invalid/timezone', times: ['10:00'] }).success).toBe(false)
 })
 
-it('uses recorded progress and early plans for the two daily slots, with one reminder per missing member', async () => {
-  const { h, runtime, task, upstream, owner, projects, id, propose, say, http, events } = await pilot('14:00', false)
+it('only reminds members who have yet to report the current workday, then summarizes those reports on Monday', async () => {
+  const { h, runtime, task, upstream, owner, projects, id, propose, say, http, events, progressPath } = await pilot('14:00', false)
+  const previous = await h.api('POST', progressPath, {
+    messageId: 'thursday-report', reportedFor: owner('丙'), summary: '周四已领取测试设备。',
+  })
+  expect(previous.status).toBe(200)
   vi.setSystemTime(new Date('2026-11-20T16:40:00+08:00'))
+  const corrected = await h.api('POST', progressPath, {
+    messageId: 'correct-thursday', corrects: previous.body.id, summary: '周四已领取两台测试设备。',
+  })
+  expect(corrected).toMatchObject({ status: 200, body: { reportedFor: owner('丙') } })
+
   const project = projects.detail(id)
   const configured = await h.api('POST', `projects/${id}/changes`, { revision: project.revision, change: {
     kind: 'project', value: { name: project.name, tracking: { ...schedule, times: ['16:50'] },
@@ -367,24 +376,24 @@ it('uses recorded progress and early plans for the two daily slots, with one rem
     if (context.candidates) {
       expect(context.candidates.flatMap((item: { recipients: { id: string }[] }) => item.recipients))
         .not.toContainEqual(expect.objectContaining({ id: owner('丙') }))
-      expect(prompt).toContain('检查重开按钮')
+      expect(prompt).toContain('移动版试玩链接已更新')
       return { suggestions: [] }
     }
     if (context.previousSteps.length) return done()
-    return tool('progress.record', { taskId: upstream.id, summary: '移动版试玩链接已更新。', nextPlan: { summary: '检查重开按钮' } })
+    return tool('progress.record', { taskId: upstream.id, summary: '移动版试玩链接已更新。' })
   })
-  await say('plan-early', '试玩链接已更新，下一个工作日我检查重开按钮。')
+  await say('friday-report', '今天的完成情况，移动版试玩链接已更新。')
   await runtime.idle()
   expect(projects.detail(id).tasks[0]!.progress).toMatchObject([{
     actorId: owner('甲'), summary: '移动版试玩链接已更新。',
-    nextPlan: { memberId: owner('甲'), date: '2026-11-23', summary: '检查重开按钮' },
   }])
+
   const messages = () => http.mock.calls.flatMap(([url, init]) => {
     if (String(url).endsWith('/accessToken')) return []
     const payload = JSON.parse(String(init?.body))
     const body = payload.msgParam ? JSON.parse(payload.msgParam) : undefined
     const text = payload.text?.content ?? payload.markdown?.text ?? body?.content ?? body?.text
-    return typeof text === 'string' ? [{ text, mentions: payload.at?.atUserIds }] : []
+    return typeof text === 'string' ? [text] : []
   })
   const advanceTo = async (at: string) => {
     await vi.advanceTimersByTimeAsync(Date.parse(at) - Date.now())
@@ -392,28 +401,30 @@ it('uses recorded progress and early plans for the two daily slots, with one rem
   }
   await advanceTo('2026-11-20T16:50:01+08:00')
   expect(events('tracking.check.resolved')).toHaveLength(1)
-  expect(messages().filter(message => message.text.includes('下一工作日计划 ·'))).toHaveLength(0)
-  await advanceTo('2026-11-20T17:00:01+08:00')
-  const reminders = messages().filter(message => message.text.includes('下一工作日计划 ·'))
-  expect(reminders).toHaveLength(1)
-  expect(reminders[0]!.text).toContain('2026-11-23')
-  expect(reminders[0]!.text).toContain('请 丙 更新')
-  expect(reminders[0]!.text).toContain(task.title)
-  expect(reminders[0]!.text).not.toContain('请 甲 更新')
+  expect(messages().filter(text => text.includes('当日完成情况 ·'))).toHaveLength(0)
 
-  // A plan without a progress summary must not be reported as a new accomplishment.
-  const saved = await h.api('POST', `projects/${id}/tasks/${task.id}/progress`, {
-    messageId: 'next-plan-from-web', planMemberId: owner('丙'), nextPlan: { summary: '准备触屏用例' },
+  await advanceTo('2026-11-20T17:00:01+08:00')
+  const reminders = messages().filter(text => text.includes('当日完成情况 ·'))
+  expect(reminders).toHaveLength(1)
+  expect(reminders[0]).toContain('2026-11-20')
+  expect(reminders[0]).toContain('请 丙 更新今天做了什么')
+  expect(reminders[0]).toContain(task.title)
+  expect(reminders[0]).not.toContain('请 甲 更新')
+
+  const saved = await h.api('POST', progressPath, {
+    messageId: 'friday-from-web', reportedFor: owner('丙'), summary: '周五已完成触屏用例。', blocker: '小屏设备还没借到。',
   })
-  expect(saved).toMatchObject({ status: 200, body: { actorId: null, summary: '',
-    nextPlan: { memberId: owner('丙'), date: '2026-11-23' } } })
+  expect(saved).toMatchObject({ status: 200, body: { actorId: null, reportedFor: owner('丙'), summary: '周五已完成触屏用例。' } })
+
   await advanceTo('2026-11-23T09:15:01+08:00')
   expect(events('tracking.daily.digest.due')).toHaveLength(1)
-  expect(events('tracking.daily.plan.due')).toHaveLength(1)
-  const digests = messages().filter(message => message.text.includes('进展汇总'))
+  expect(events('tracking.daily.update.due')).toHaveLength(1)
+  const digests = messages().filter(text => text.includes('进展汇总'))
   expect(digests).toHaveLength(1)
-  expect(digests[0]!.text).toContain('2026-11-20 进展汇总')
-  expect(digests[0]!.text).toContain('移动版试玩链接已更新')
-  expect(digests[0]!.text).toContain('丙 · 未记录进展')
-  expect(digests[0]!.text).not.toContain('准备触屏用例')
+  expect(digests[0]).toContain('2026-11-20 进展汇总')
+  expect(digests[0]).toContain('移动版试玩链接已更新')
+  expect(digests[0]).toContain('丙 · 1 条')
+  expect(digests[0]).toContain('周五已完成触屏用例')
+  expect(digests[0]).toContain('小屏设备还没借到')
+  expect(digests[0]).not.toContain('周四已领取两台测试设备')
 })

@@ -493,8 +493,9 @@ function TaskDetail({ t, project, task, execution, reviewAvailable, reviewMember
           <p className="dt-hint"><time dateTime={entry.at}>{new Date(entry.at).toLocaleString()}</time>{' · '}
             {entry.source === 'request' ? t('project.tracking.web') : entry.source === 'agent' ? t('project.tracking.agent') : entry.source}</p>
           {entry.summary && <p className="dt-project-description">{entry.summary}</p>}
-          {entry.nextPlan && <p className="dt-project-description">{t('project.dailyProgress.plan')} · {entry.nextPlan.date} · {
-            project.members.find(member => member.id === entry.nextPlan?.memberId)?.name ?? t('project.formerMember')} · {entry.nextPlan.summary}</p>}
+          {entry.reportedFor && <p className="dt-hint">{t('project.dailyProgress.reportedFor', {
+            member: project.members.find(member => member.id === entry.reportedFor)?.name ?? t('project.formerMember'),
+          })}</p>}
           {entry.blocker && <p>{t('project.tracking.blocker')} · {entry.blocker}</p>}
           {entry.links.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{url}</a></p>)}
           {entry.original && <details><summary>{t('project.tracking.original')}</summary><p className="dt-project-description">{entry.original}</p></details>}
@@ -701,29 +702,24 @@ function ProjectWorkspace({ t, call, id, directory, openTicket, changed, directo
       <Field label={t('project.deliveryLinks')}><textarea className="dt-textarea" name="links" rows={3} /></Field>
     </Editor>; break
     case 'progress': dialog = <Editor t={t} title={t(editor.entry ? 'project.tracking.correct' : 'project.tracking.record')} close={close} save={async data => {
-      const plan = field(data, 'nextPlan')
       await call('POST projects/:id/tasks/:taskId/progress', { id, taskId: editor.task.id,
         body: { messageId: field(data, 'messageId'), summary: field(data, 'summary'), blocker: field(data, 'blocker') || undefined,
           links: field(data, 'links').split(/\s+/).filter(Boolean), corrects: editor.entry?.id,
-          ...(plan && { nextPlan: { date: field(data, 'planDate') || undefined, summary: plan }, planMemberId: field(data, 'planMember') || undefined }) } })
+          ...(data.has('reportedFor') && { reportedFor: optional(data, 'reportedFor') }) } })
       await reload()
     }}>
       <p>{editor.task.title}</p>
-      <Field label={t('project.tracking.summary')}><textarea className="dt-textarea" name="summary" required={!project.dailyProgress && !editor.entry?.nextPlan} maxLength={4000} rows={4}
+      <Field label={t('project.tracking.summary')}><textarea className="dt-textarea" name="summary" required maxLength={4000} rows={4}
         defaultValue={editor.entry?.summary} /></Field>
       <Field label={t('project.tracking.blocker')}><textarea className="dt-textarea" name="blocker" maxLength={2000} rows={2}
         defaultValue={editor.entry?.blocker} /></Field>
       <Field label={t('project.deliveryLinks')}><textarea className="dt-textarea" name="links" rows={2} defaultValue={editor.entry?.links.join('\n')} /></Field>
-      {(project.dailyProgress || editor.entry?.nextPlan) && <>
-        <Field label={t('project.dailyProgress.plan')}><textarea className="dt-textarea" name="nextPlan" maxLength={2000} rows={2}
-          defaultValue={editor.entry?.nextPlan?.summary} /></Field>
-        <Field label={t('project.dailyProgress.date')}><Input type="date" name="planDate" defaultValue={editor.entry?.nextPlan?.date} /></Field>
-        <Field label={t('project.dailyProgress.member')}><select className="dt-select" name="planMember"
-          defaultValue={editor.entry?.nextPlan?.memberId ?? editor.task.ownerId ?? ''}>
-          <option value="">{t('project.dailyProgress.chooseMember')}</option>
+      {(project.dailyProgress || editor.entry?.reportedFor) && <Field label={t('project.dailyProgress.member')}>
+        <select className="dt-select" name="reportedFor" defaultValue={editor.entry?.reportedFor ?? ''}>
+          <option value="">{t('project.localOperator')}</option>
           {project.members.filter(member => !isProjectAgent(member)).map(member => <option value={member.id} key={member.id}>{member.name}</option>)}
-        </select></Field>
-      </>}
+        </select>
+      </Field>}
     </Editor>; break
     case 'tracking': dialog = <Editor t={t} title={t('project.tracking.request')} close={close} submitLabel={t('project.tracking.request')} save={async data => {
       await call('POST projects/:id/tasks/:taskId/tracking', { id, taskId: editor.task.id,

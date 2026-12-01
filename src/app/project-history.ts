@@ -65,7 +65,7 @@ export class ProjectHistory {
         }
         for (const entry of progress?.slice(oldProgress?.length ?? 0) ?? []) {
           events.publisher('history').publish({ id: entry.id, type: progressRecorded.type, projectId: project.id, taskId: task.id, causeId,
-            data: { progressId: entry.id, reason: entry.summary || (entry.nextPlan ? `计划 ${entry.nextPlan.date}：${entry.nextPlan.summary}` : ''), author: entry.author, source: entry.source, messageId: entry.messageId, corrects: entry.corrects } })
+            data: { progressId: entry.id, reason: entry.summary, author: entry.author, source: entry.source, messageId: entry.messageId, corrects: entry.corrects } })
         }
       }
       if (!changes.length) return
