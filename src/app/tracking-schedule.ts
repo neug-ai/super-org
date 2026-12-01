@@ -17,6 +17,15 @@ export const TrackingSchedule = z.strictObject({
   'Check times must fall within project working hours')
 export type TrackingSchedule = z.output<typeof TrackingSchedule>
 
+export const DailyProgressSchedule = z.strictObject({
+  timeZone,
+  morning: time.optional(),
+  evening: time.optional(),
+}).refine(({ morning, evening }) => !!(morning || evening) && (!morning || !evening || morning < evening),
+  'Choose at least one daily time and schedule the morning before the evening')
+export type DailyProgressSchedule = z.output<typeof DailyProgressSchedule>
+export type WeekdaySchedule = Pick<TrackingSchedule, 'timeZone' | 'times'>
+
 function calendar(timeZone: string) {
   const format = new Intl.DateTimeFormat('en-GB', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
@@ -35,7 +44,7 @@ export function inWorkingHours(schedule: TrackingSchedule, at: number): boolean 
 }
 
 /** Find the nearest slots using local calendar dates. Skip nonexistent DST minutes and use the first occurrence of repeated minutes. */
-export function trackingSlots(schedule: TrackingSchedule, now: number): { latest: number; next: number } {
+export function trackingSlots(schedule: WeekdaySchedule, now: number): { latest: number; next: number } {
   const local = calendar(schedule.timeZone)
   const today = local(now).date
   let latest = -Infinity, next = Infinity
@@ -54,4 +63,14 @@ export function trackingSlots(schedule: TrackingSchedule, now: number): { latest
     }
   }
   return { latest, next }
+}
+
+export function projectDate(timeZone: string, at: number): string {
+  return new Date(calendar(timeZone)(at).date).toISOString().slice(0, 10)
+}
+
+export function adjacentWorkday(date: string, direction: -1 | 1): string {
+  let cursor = Date.parse(date + 'T00:00:00Z') + direction * day
+  while (!weekday(cursor)) cursor += direction * day
+  return new Date(cursor).toISOString().slice(0, 10)
 }

@@ -9,6 +9,14 @@
         "tracking.check.due": {
           "enabled": true,
           "description": "按项目时间表检查一次当前未完成的任务。"
+        },
+        "tracking.daily.digest.due": {
+          "enabled": true,
+          "description": "按成员汇总上一工作日已记录的进展与卡点。"
+        },
+        "tracking.daily.plan.due": {
+          "enabled": true,
+          "description": "提醒尚未登记下一工作日计划的任务负责人。"
         }
       }
     }

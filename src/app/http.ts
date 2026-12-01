@@ -236,8 +236,8 @@ function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 
         channel: { source: 'request', thread: params.id, address: { projectId: params.id } } }, params.taskId, evidence)
     },
     'POST projects/:id/tasks/:taskId/progress': async ({ params, body }) => {
-      const { messageId, ...input } = ProgressInput.extend({ messageId: ticketId }).parse(await body())
-      return projects.recordProgress(params.id, params.taskId, input, { actorId: null, source: 'request', messageId })
+      const { messageId, planMemberId, ...input } = ProgressInput.safeExtend({ messageId: ticketId, planMemberId: ticketId.optional() }).parse(await body())
+      return projects.recordProgress(params.id, params.taskId, input, { actorId: null, source: 'request', messageId }, planMemberId)
     },
     'POST projects/:id/tasks/:taskId/tracking': async ({ params, body }) => {
       if (!host?.projectTracking) throw new ProjectError(409, '进展跟进服务尚未启动。')

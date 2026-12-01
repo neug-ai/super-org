@@ -10,7 +10,7 @@ import type { Health } from '../sources/host.ts'
 import type { Store } from './store.ts'
 import type { ExecutorLoad } from './views/tickets.ts'
 import { currentReview, deliveryScopeChanged, nextDelivery, type DeliveryEvidence, type ProjectReview, type ReviewEntry, type ReviewOutcome } from './project-deliveries.ts'
-import { TrackingSchedule } from './tracking-schedule.ts'
+import { adjacentWorkday, DailyProgressSchedule, projectDate, TrackingSchedule } from './tracking-schedule.ts'
 import { isProjectAgent, projectAgentAccount } from './project-member.ts'
 
 const title = z.string().trim().min(1).max(200)
@@ -55,6 +55,7 @@ export const ProjectInput = z.strictObject({
   conversationBindings: z.record(z.string().regex(/^[a-z][a-z0-9-]{0,31}$/), z.string().trim().min(1).max(300)).optional(),
   autoAdvance: z.boolean().optional(),
   tracking: TrackingSchedule.nullable().optional(),
+  dailyProgress: DailyProgressSchedule.nullable().optional(),
 })
 export type ProjectInput = z.input<typeof ProjectInput>
 const Priority = z.enum(['do', 'schedule', 'delegate', 'eliminate'])
@@ -96,14 +97,20 @@ export const ProjectChange = z.strictObject({
 })
 export type ProjectChange = z.input<typeof ProjectChange>
 export const ProgressInput = z.strictObject({
-  summary: z.string().trim().min(1).max(4000),
+  summary: z.string().trim().max(4000).default(''),
+  nextPlan: z.strictObject({ date: z.iso.date().optional(), summary: z.string().trim().min(1).max(2000) }).optional(),
   blocker: z.string().trim().min(1).max(2000).optional(),
   links: z.array(z.url({ protocol: /^https?$/ }).max(2000)).max(10).default([]),
   corrects: id.optional(),
-})
+}).refine(({ summary, nextPlan }) => !!(summary || nextPlan), 'Provide progress or a next-workday plan')
 export type ProgressInput = z.input<typeof ProgressInput>
 export interface ProgressOrigin { actorId: string | null; source: string; messageId: string; original?: string }
-export type TaskProgress = z.output<typeof ProgressInput> & ProgressOrigin & { id: string; author: string; at: string }
+export type TaskProgress = Omit<z.output<typeof ProgressInput>, 'nextPlan'> & ProgressOrigin & { id: string; author: string; at: string;
+  nextPlan?: { date: string; summary: string; memberId: string } }
+export function effectiveProgress(entries: readonly TaskProgress[] = []): TaskProgress[] {
+  const corrected = new Set(entries.map(entry => entry.corrects))
+  return entries.filter(entry => !corrected.has(entry.id))
+}
 export type ProjectTask = Omit<z.output<typeof TaskInput>, 'executionMode'> & {
   id: string; createdAt: string; updatedAt: string; completedAt: string | null; executionMode?: 'manual' | 'agent' | null
   executionStartedAt?: string
@@ -371,7 +378,7 @@ export class Projects {
   }
 
   /** Append evidence without altering execution, acceptance, or dependency state. */
-  recordProgress(projectId: string, taskId: string, input: ProgressInput, origin: ProgressOrigin): TaskProgress {
+  recordProgress(projectId: string, taskId: string, input: ProgressInput, origin: ProgressOrigin, planMemberId?: string): TaskProgress {
     return this.store.atomic(() => {
       const project = this.require(projectId)
       const task = requireRecord(project.tasks, taskId, 'Task')
@@ -390,7 +397,18 @@ export class Projects {
         if (prior.actorId !== origin.actorId) throw new ProjectError(403, 'Only the original author can correct this progress')
         if (history.some(item => item.corrects === prior.id)) throw new ProjectError(409, 'Correct the latest version of this progress entry')
       }
-      const record: TaskProgress = { ...value, ...origin, id, author: member ? member.name : '本地操作者', at: isoNow() }
+      const at = isoNow()
+      const { nextPlan, ...progress } = value
+      const record: TaskProgress = { ...progress, ...origin, id, author: member ? member.name : '本地操作者', at }
+      if (nextPlan) {
+        const target = member ? member.id : planMemberId
+        if (!target || !project.memberIds.includes(target) || !this.store.get(KV.projects.member(target)))
+          throw new ProjectError(400, '请指定此次计划对应的项目成员。')
+        const zone = project.dailyProgress?.timeZone ?? project.tracking?.timeZone
+        if (!zone && !nextPlan.date) throw new ProjectError(400, '请填写计划日期或设置项目时区。')
+        const date = nextPlan.date ?? adjacentWorkday(projectDate(zone!, Date.parse(at)), 1)
+        record.nextPlan = { date, summary: nextPlan.summary, memberId: target }
+      }
       history.push(record)
       this.save(project)
       return record

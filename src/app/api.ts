@@ -43,7 +43,7 @@ export interface Api {
   'GET projects/workspace/storage': { response: ReturnType<typeof import('./project-history.ts').databaseStorage> }
   'POST projects/:id/synchronization/:operationId/retry': { response: { status: 'queued' } }
   'POST projects/:id/tasks/:taskId/deliveries': { body: { messageId: string; summary: string; links?: string[]; outcome?: 'accepted' | 'rejected' }; response: ReturnType<ProjectReviews['deliver']> }
-  'POST projects/:id/tasks/:taskId/progress': { body: ProgressInput & { messageId: string }; response: TaskProgress }
+  'POST projects/:id/tasks/:taskId/progress': { body: ProgressInput & { messageId: string; planMemberId?: string }; response: TaskProgress }
   'POST projects/:id/tasks/:taskId/tracking': { body: { messageId: string; focus?: string }; response: ProjectEvent }
   'POST projects/:id/tasks/:taskId/reviews/:reviewId': { body: import('zod').input<typeof import('./project-reviews.ts').ReviewInput> & { messageId: string }; response: ReturnType<ProjectReviews['decide']> }
   'GET projects/workflow': { response: ReturnType<ProjectEvents['view']> }
