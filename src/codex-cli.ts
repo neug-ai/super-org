@@ -24,6 +24,7 @@ import { DingTalk, dingTalkKind } from './sources/dingtalk.ts'
 import { githubKind, watchGithub } from './sources/github.ts'
 import { feishuKind, runFeishu } from './sources/feishu.ts'
 import { alidingCalendar } from './infra/aliding-calendar.ts'
+import { apCli } from './infra/ap-cli.ts'
 import { GithubAppSchema } from './infra/github-app.ts'
 
 const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`
@@ -255,6 +256,7 @@ async function main(): Promise<void> {
   const binary = robotAgents.binary('codex') ?? process.env.CODEX_BINARY ?? 'codex'
   const calendar = alidingCalendar(process.env.SUPERAGENT_DINGTALK_CALENDAR, stateDir,
     fileURLToPath(new URL('../scripts/aliding-calendar-actions.py', import.meta.url)))
+  const apReader = apCli(process.env.SUPERAGENT_PROJECT_AP_CONFIG?.trim())
   const harness = new CodexHarness(ctx, { binary, model, sandbox, port })
   let runtime: Runtime | undefined, robot: DingTalk | undefined
   const githubController = new AbortController()
@@ -276,7 +278,7 @@ async function main(): Promise<void> {
     runtime = new Runtime(ctx, machine, () => { log('restart_required'); void stop() },
       notificationGroup, trigger => robot?.received(trigger),
       (ticketId, deliveryId, triggerId) => robot?.bindWorkerDelivery(ticketId, deliveryId, triggerId),
-      undefined, robotAgents, calendar)
+      undefined, robotAgents, calendar, apReader)
     runtime.lifetime.addEventListener('abort', () => { githubController.abort(); robot?.stop(); void harness.close() }, { once: true })
     runtime.sources.register(githubKind)
     runtime.sources.register(feishuKind)

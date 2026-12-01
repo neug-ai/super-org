@@ -17,6 +17,7 @@ export interface EffectPayloads {
   'project-events': Record<string, never>
   'project-agent': { runId: string }
   'project-calendar': Record<string, never>
+  'project-ap': Record<string, never>
   'project-tracking': Record<string, never>
   'project-plan': ProjectPlanRequest
   'project-issue': ProjectIssueRequest

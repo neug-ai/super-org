@@ -67,6 +67,33 @@ App 模式需要对读取的仓库安装应用。首次启动可以用 `SUPERAGE
 2. 使用上面的 HTTPS 代理，或直接在本机局域网 IPv4 上启用 HTTPS。直接访问时，把 `SUPERAGENT_PROJECT_PUBLIC_ORIGIN` 设置为例如 `https://192.168.1.10:3092`，端口与 `SUPERAGENT_PROJECT_PUBLIC_PORT` 一致，填写 `SUPERAGENT_PROJECT_PUBLIC_TLS_CERT_FILE` 和 `SUPERAGENT_PROJECT_PUBLIC_TLS_KEY_FILE`。证书须受浏览器信任，并在 SAN 中包含该 IP。直接监听只允许配置网卡的同网段客户端。
 3. 用 `pnpm start:codex --env-file .env` 启动完整服务。访问配置的 HTTPS 地址下的 `/orchestrator/projects` 并登录。该面板显示操作者所属项目，支持提交自己的交付及记录验收结果。待验收任务拖到「完成」时会打开对应版本的验收表单，提交通过后才进入「完成」。
 
+## 项目 AP 只读查询
+
+完整服务可使用本机安装的官方 `ap-client` 查询 Agent Platform 实验。已核对 CLI 版本 `0.11.0`。在部署环境设置 `SUPERAGENT_PROJECT_AP_CONFIG` 指向一份绝对路径的 JSON 配置。示例中的域名、项目 ID、集群和身份均需替换。
+
+```json
+{
+  "binary": "/absolute/path/to/ap",
+  "baseUrl": "https://ap.example.com",
+  "projects": {
+    "00000000-0000-4000-8000-000000000000": {
+      "clusters": ["example-cluster"],
+      "members": [
+        {
+          "corpId": "example-dingtalk-organization",
+          "staffId": "000123",
+          "keyFile": "/absolute/path/to/private/member-ap-key"
+        }
+      ]
+    }
+  }
+}
+```
+
+- 将每位成员自己的 AP Key 存入独立文件，归运行 Super Org 的系统账号所有，权限设为 `0600`，放在项目工作目录之外。普通部署环境只填配置文件路径。群聊、项目仓库和 Agent 提示词中都无需填写 Key。
+- 只为允许共享 AP 查询摘要的项目群配置这项能力。工具使用原始钉钉消息中的组织和工号校验成员，同时保留工号的前导零。修改项目、集群或成员授权列表后重启服务。
+- 授权成员可在绑定群里 @ 机器人询问「有哪些 AP 集群」「查某个集群最近的评测组」「对比这两组同题分数」或「看看这组为什么没产分」。可查询基准目录、实验组、运行状态、评分汇总、同题差值和异常样本。结果通过后台队列返回同一会话。
+
 ## 升级与数据迁移
 
 升级时停止服务，对 `orchestrator.sqlite` 制作一致性备份，拉取代码，运行 `pnpm install --frozen-lockfile` 和 `pnpm check`，再用原状态目录启动。原任务、工单、配置和事件随数据库继续使用。换机继续执行还需要迁移工单工作区、Codex 会话和相关路径。 [存量兼容](events/project-history.zh-CN.md)

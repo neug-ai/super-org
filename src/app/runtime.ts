@@ -54,6 +54,7 @@ import { DeliveryReady, deliveryReady } from './events/delivery-ready.ts'
 import { TaskBlocked, taskBlocked } from './events/task-blocked.ts'
 import { ProjectCalendar, type CalendarExecutor } from './project-calendar.ts'
 import { ProjectAgent } from './project-agent.ts'
+import { ProjectAp, type ApReader } from './project-ap.ts'
 import { ProjectTools } from './project-tools.ts'
 import { Communication } from './communication.ts'
 import { ProjectReviews } from './project-reviews.ts'
@@ -131,7 +132,8 @@ export class Runtime extends Service implements SourceHost {
   constructor(ctx: Context, readonly machine: Machine, restart: () => void, private readonly notificationGroup?: string,
     received?: (trigger: Trigger) => void,
     workerDelivery?: (ticketId: string, deliveryId: string, triggerId: string) => { card_id: string; ticket_id: string; trigger_id: string } | undefined,
-    projectPlanner?: ProjectPlanner, private readonly robotAgents?: RobotAgents, calendarExecutor?: CalendarExecutor | readonly CalendarExecutor[]) {
+    projectPlanner?: ProjectPlanner, private readonly robotAgents?: RobotAgents, calendarExecutor?: CalendarExecutor | readonly CalendarExecutor[],
+    apReader?: ApReader) {
     super(ctx, 'orchestrator')
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
@@ -209,15 +211,19 @@ export class Runtime extends Service implements SourceHost {
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       let communication: Communication | undefined
+      let ap: ProjectAp | undefined
       const channels = this.projectChannels = new ProjectChannels(store, this)
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
         prepare: message => bindDingTalkReply(runtime.context({ kind: 'dingtalk', health: [] }), communication?.prepare(message) ?? message),
-        obsolete: message => channels.obsolete(message) || this.projectTracking.obsolete(message) || this.projectTracking.daily.obsolete(message),
+        obsolete: message => channels.obsolete(message) || this.projectTracking.obsolete(message) || this.projectTracking.daily.obsolete(message) ||
+          !!ap?.obsolete(message),
         acknowledgementId: (ticketId, trigger) => cardAcknowledgementId(runtime.context({ kind: 'dingtalk', health: [] }), ticketId, trigger),
         mirrors: message => githubMentionReplies(runtime.context({ kind: 'dingtalk', health: [] }), message) })
       communication = this.communication = new Communication({ store, channels, events: projectEvents, effects, outbox,
         planner: () => this.projectPlanning?.planner, lifetime: this.lifetime, capabilities: () => this.runtimeCapabilities(),
         formats: source => sources.kind(source)?.channel?.formats ?? ['text'],
+        runnable: () => setup.configured() && !this.paused() && !this.closing() })
+      ap = new ProjectAp({ store, effects, channels, reader: apReader, notify: message => outbox.send(message), signal: this.lifetime,
         runnable: () => setup.configured() && !this.paused() && !this.closing() })
       projectEvents.register('execution', [deliveryReady, taskBlocked])
       this.projectReviews = new ProjectReviews({ store, channels, events: projectEvents, notify: message => this.communication.notify(message) })
@@ -258,6 +264,7 @@ export class Runtime extends Service implements SourceHost {
           stop: (projectId, taskId, ticketId) => this.stopProjectTask(projectId, taskId, ticketId),
           follow: (projectId, taskId, ticketId, text, origin, materials) => this.followProjectTask(projectId, taskId, ticketId, text, origin, materials),
           reply: (context, taskId, url, text) => this.projectRepository.reply(context, taskId, url, text) })
+        if (apReader) tools.register(ap.operation())
         this.projectAgent = new ProjectAgent({ store, channels, events: projectEvents, effects, tools, planner: () => planning.planner,
           notify: message => this.communication.notify(message), lifetime: this.lifetime,
           attachmentDirectory: attachmentDirectory(machine.stateDir),
