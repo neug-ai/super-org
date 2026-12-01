@@ -173,7 +173,7 @@ export class ProjectTools {
     this.register(operation('runtime.inspect', '读取真实运行能力、消息通道、格式支持、最近成功发送的实际格式和原生审批限制；不能修改权限或假装已查阅外部文档。', z.strictObject({}), context => ({
       summary: '已读取运行能力', data: host.capabilities(context.channel),
     })))
-    this.register(operation('progress.record', '追加成员报告或当前项目 Agent 实际完成的任务进展。可记录卡点、证据和本人上次报告的 corrects。等待依赖时也能记录准备工作。计划或猜测不能当成成果。',
+    this.register(operation('progress.record', '追加成员报告或当前项目 Agent 实际完成的任务进展。成员明确说明当天暂无进展时，可记录这次更新及其实际卡点。可记录证据和本人上次报告的 corrects。等待依赖时也能记录准备工作。计划或猜测不能当成成果。',
       ProgressInput.extend({ taskId: id }), (context, { taskId, ...input }) => ({
         summary: '已记录任务进展。', data: this.projects.recordProgress(context.projectId, taskId, input, {
           actorId: context.actorId, messageId: context.messageId, source: context.event && context.actorId ? 'agent' : context.channel.source,

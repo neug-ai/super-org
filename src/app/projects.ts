@@ -10,7 +10,7 @@ import type { Health } from '../sources/host.ts'
 import type { Store } from './store.ts'
 import type { ExecutorLoad } from './views/tickets.ts'
 import { currentReview, deliveryScopeChanged, nextDelivery, type DeliveryEvidence, type ProjectReview, type ReviewEntry, type ReviewOutcome } from './project-deliveries.ts'
-import { TrackingSchedule } from './tracking-schedule.ts'
+import { DailyProgressSchedule, TrackingSchedule } from './tracking-schedule.ts'
 import { isProjectAgent, projectAgentAccount } from './project-member.ts'
 
 const title = z.string().trim().min(1).max(200)
@@ -55,6 +55,7 @@ export const ProjectInput = z.strictObject({
   conversationBindings: z.record(z.string().regex(/^[a-z][a-z0-9-]{0,31}$/), z.string().trim().min(1).max(300)).optional(),
   autoAdvance: z.boolean().optional(),
   tracking: TrackingSchedule.nullable().optional(),
+  dailyProgress: DailyProgressSchedule.nullable().optional(),
 })
 export type ProjectInput = z.input<typeof ProjectInput>
 const Priority = z.enum(['do', 'schedule', 'delegate', 'eliminate'])
@@ -103,7 +104,11 @@ export const ProgressInput = z.strictObject({
 })
 export type ProgressInput = z.input<typeof ProgressInput>
 export interface ProgressOrigin { actorId: string | null; source: string; messageId: string; original?: string }
-export type TaskProgress = z.output<typeof ProgressInput> & ProgressOrigin & { id: string; author: string; at: string }
+export type TaskProgress = z.output<typeof ProgressInput> & ProgressOrigin & { id: string; author: string; at: string; reportedFor?: string }
+export function effectiveProgress(entries: readonly TaskProgress[] = []): TaskProgress[] {
+  const corrected = new Set(entries.map(entry => entry.corrects))
+  return entries.filter(entry => !corrected.has(entry.id))
+}
 export type ProjectTask = Omit<z.output<typeof TaskInput>, 'executionMode'> & {
   id: string; createdAt: string; updatedAt: string; completedAt: string | null; executionMode?: 'manual' | 'agent' | null
   executionStartedAt?: string
@@ -371,7 +376,7 @@ export class Projects {
   }
 
   /** Append evidence without altering execution, acceptance, or dependency state. */
-  recordProgress(projectId: string, taskId: string, input: ProgressInput, origin: ProgressOrigin): TaskProgress {
+  recordProgress(projectId: string, taskId: string, input: ProgressInput, origin: ProgressOrigin, reportedFor?: string | null): TaskProgress {
     return this.store.atomic(() => {
       const project = this.require(projectId)
       const task = requireRecord(project.tasks, taskId, 'Task')
@@ -385,12 +390,17 @@ export class Projects {
         return existing
       }
       const value = ProgressInput.parse(input)
-      if (value.corrects) {
-        const prior = requireRecord(history, value.corrects, 'Progress entry')
+      const prior = value.corrects ? requireRecord(history, value.corrects, 'Progress entry') : undefined
+      if (prior) {
         if (prior.actorId !== origin.actorId) throw new ProjectError(403, 'Only the original author can correct this progress')
         if (history.some(item => item.corrects === prior.id)) throw new ProjectError(409, 'Correct the latest version of this progress entry')
       }
-      const record: TaskProgress = { ...value, ...origin, id, author: member ? member.name : '本地操作者', at: isoNow() }
+      if (reportedFor && (origin.actorId !== null || origin.source !== 'request' ||
+        !project.memberIds.includes(reportedFor) || !this.store.get(KV.projects.member(reportedFor))))
+        throw new ProjectError(400, '请为代录进展选择当前项目成员。')
+      const subject = reportedFor === undefined ? prior?.reportedFor : reportedFor
+      const record: TaskProgress = { ...value, ...origin, id, author: member ? member.name : '本地操作者', at: isoNow(),
+        ...(subject && { reportedFor: subject }) }
       history.push(record)
       this.save(project)
       return record

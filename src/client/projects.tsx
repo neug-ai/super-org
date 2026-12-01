@@ -115,6 +115,14 @@ function ProjectFields({ t, project }: Basic & { project?: Project }) {
         <Field label={t('project.tracking.start')}><Input type="time" name="trackingStart" required defaultValue={project?.tracking?.workHours.start ?? '09:00'} /></Field>
         <Field label={t('project.tracking.end')}><Input type="time" name="trackingEnd" required defaultValue={project?.tracking?.workHours.end ?? '18:00'} /></Field>
       </div>}
+      <h4>{t('project.dailyProgress')}</h4>
+      <p className="dt-hint">{t('project.dailyProgress.help')}</p>
+      <div className="dt-project-grid">
+        <Field label={t('project.tracking.zone')}><Input name="dailyZone" maxLength={100}
+          defaultValue={project?.dailyProgress?.timeZone ?? project?.tracking?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone} /></Field>
+        <Field label={t('project.dailyProgress.morning')}><Input type="time" name="dailyMorning" defaultValue={project?.dailyProgress?.morning} /></Field>
+        <Field label={t('project.dailyProgress.evening')}><Input type="time" name="dailyEvening" defaultValue={project?.dailyProgress?.evening} /></Field>
+      </div>
     </fieldset>
   </>
 }
@@ -124,6 +132,9 @@ const projectValue = (data: FormData) => ({
   autoAdvance: data.has('autoAdvance'),
   tracking: data.has('tracking') ? { timeZone: field(data, 'trackingZone'), times: field(data, 'trackingTimes').split(/[\s,，]+/).filter(Boolean),
     workHours: { start: field(data, 'trackingStart'), end: field(data, 'trackingEnd') } } : null,
+  dailyProgress: field(data, 'dailyMorning') || field(data, 'dailyEvening') ? {
+    timeZone: field(data, 'dailyZone'), morning: field(data, 'dailyMorning') || undefined, evening: field(data, 'dailyEvening') || undefined,
+  } : null,
   status: (field(data, 'status') || 'active') as Project['status'],
 })
 
@@ -481,7 +492,10 @@ function TaskDetail({ t, project, task, execution, reviewAvailable, reviewMember
               onClick={() => editor({ ...base, type: 'progress', entry })}>{t('project.tracking.correct')}</Button>}</div>
           <p className="dt-hint"><time dateTime={entry.at}>{new Date(entry.at).toLocaleString()}</time>{' · '}
             {entry.source === 'request' ? t('project.tracking.web') : entry.source === 'agent' ? t('project.tracking.agent') : entry.source}</p>
-          <p className="dt-project-description">{entry.summary}</p>
+          {entry.summary && <p className="dt-project-description">{entry.summary}</p>}
+          {entry.reportedFor && <p className="dt-hint">{t('project.dailyProgress.reportedFor', {
+            member: project.members.find(member => member.id === entry.reportedFor)?.name ?? t('project.formerMember'),
+          })}</p>}
           {entry.blocker && <p>{t('project.tracking.blocker')} · {entry.blocker}</p>}
           {entry.links.map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">{url}</a></p>)}
           {entry.original && <details><summary>{t('project.tracking.original')}</summary><p className="dt-project-description">{entry.original}</p></details>}
@@ -690,7 +704,8 @@ function ProjectWorkspace({ t, call, id, directory, openTicket, changed, directo
     case 'progress': dialog = <Editor t={t} title={t(editor.entry ? 'project.tracking.correct' : 'project.tracking.record')} close={close} save={async data => {
       await call('POST projects/:id/tasks/:taskId/progress', { id, taskId: editor.task.id,
         body: { messageId: field(data, 'messageId'), summary: field(data, 'summary'), blocker: field(data, 'blocker') || undefined,
-          links: field(data, 'links').split(/\s+/).filter(Boolean), corrects: editor.entry?.id } })
+          links: field(data, 'links').split(/\s+/).filter(Boolean), corrects: editor.entry?.id,
+          ...(data.has('reportedFor') && { reportedFor: optional(data, 'reportedFor') }) } })
       await reload()
     }}>
       <p>{editor.task.title}</p>
@@ -699,6 +714,12 @@ function ProjectWorkspace({ t, call, id, directory, openTicket, changed, directo
       <Field label={t('project.tracking.blocker')}><textarea className="dt-textarea" name="blocker" maxLength={2000} rows={2}
         defaultValue={editor.entry?.blocker} /></Field>
       <Field label={t('project.deliveryLinks')}><textarea className="dt-textarea" name="links" rows={2} defaultValue={editor.entry?.links.join('\n')} /></Field>
+      {(project.dailyProgress || editor.entry?.reportedFor) && <Field label={t('project.dailyProgress.member')}>
+        <select className="dt-select" name="reportedFor" defaultValue={editor.entry?.reportedFor ?? ''}>
+          <option value="">{t('project.localOperator')}</option>
+          {project.members.filter(member => !isProjectAgent(member)).map(member => <option value={member.id} key={member.id}>{member.name}</option>)}
+        </select>
+      </Field>}
     </Editor>; break
     case 'tracking': dialog = <Editor t={t} title={t('project.tracking.request')} close={close} submitLabel={t('project.tracking.request')} save={async data => {
       await call('POST projects/:id/tasks/:taskId/tracking', { id, taskId: editor.task.id,

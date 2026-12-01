@@ -52,7 +52,7 @@ export class ProjectHistory {
     for (const type of [changed.type, imported.type, progressRecorded.type]) events.handle(type, () => ({ status: 'applied' }))
     const unobserve = store.observe(KV.projects.project, (project, previous) => {
       if (!project) return
-      const changes: { field: string; before: unknown; after: unknown }[] = ['name', 'objective', 'status', 'repository', 'autoAdvance', 'tracking', 'memberIds', 'milestones', 'decisions']
+      const changes: { field: string; before: unknown; after: unknown }[] = ['name', 'objective', 'status', 'repository', 'autoAdvance', 'tracking', 'dailyProgress', 'memberIds', 'milestones', 'decisions']
         .filter(field => JSON.stringify(previous?.[field as keyof Project]) !== JSON.stringify(project[field as keyof Project]))
         .map(field => ({ field, before: previous?.[field as keyof Project], after: project[field as keyof Project] }))
       const tasks: string[] = []

@@ -224,9 +224,13 @@ it('saves automatic checks in project settings and records progress from a waiti
     await act(async () => { toggle.click() })
     settings.querySelector<HTMLInputElement>('[name="trackingZone"]')!.value = 'Asia/Shanghai'
     settings.querySelector<HTMLInputElement>('[name="trackingTimes"]')!.value = '10:30, 16:30'
+    settings.querySelector<HTMLInputElement>('[name="dailyZone"]')!.value = 'Asia/Shanghai'
+    settings.querySelector<HTMLInputElement>('[name="dailyMorning"]')!.value = '09:30'
+    settings.querySelector<HTMLInputElement>('[name="dailyEvening"]')!.value = '17:45'
     await act(async () => { settings.requestSubmit() })
     expect(call).toHaveBeenCalledWith('POST projects/:id/changes', expect.objectContaining({ body: { revision: 1,
       change: { kind: 'project', value: expect.objectContaining({ autoAdvance: false,
+        dailyProgress: { timeZone: 'Asia/Shanghai', morning: '09:30', evening: '17:45' },
         tracking: { timeZone: 'Asia/Shanghai', times: ['10:30', '16:30'], workHours: { start: '09:00', end: '18:00' } } }) } } }))
     expect(settings.textContent).toContain(zh['project.settings.saved'])
     await act(async () => { button(zh['project.tasks']).click() })

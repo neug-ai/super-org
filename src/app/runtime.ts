@@ -212,7 +212,7 @@ export class Runtime extends Service implements SourceHost {
       const channels = this.projectChannels = new ProjectChannels(store, this)
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
         prepare: message => bindDingTalkReply(runtime.context({ kind: 'dingtalk', health: [] }), communication?.prepare(message) ?? message),
-        obsolete: message => channels.obsolete(message) || this.projectTracking.obsolete(message),
+        obsolete: message => channels.obsolete(message) || this.projectTracking.obsolete(message) || this.projectTracking.daily.obsolete(message),
         acknowledgementId: (ticketId, trigger) => cardAcknowledgementId(runtime.context({ kind: 'dingtalk', health: [] }), ticketId, trigger),
         mirrors: message => githubMentionReplies(runtime.context({ kind: 'dingtalk', health: [] }), message) })
       communication = this.communication = new Communication({ store, channels, events: projectEvents, effects, outbox,
@@ -234,7 +234,7 @@ export class Runtime extends Service implements SourceHost {
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const planner = robotAgents ? () => robotAgents.planner(robotAgents.active(store.get(KV.runtime.robotPlanner))) : projectPlanner
-      this.projectTracking = new ProjectTracking({ store, effects, events: projectEvents, planner: () => this.projectPlanning?.planner,
+      this.projectTracking = new ProjectTracking({ store, channels, effects, events: projectEvents, planner: () => this.projectPlanning?.planner,
         recipient: (project, owner, preferredSource) => channels.target(project, owner, preferredSource),
         channelAllowed: channel => sources.channelAllowed(channel), notify: message => this.communication.notify(message),
         lifetime: this.lifetime, runnable: () => setup.configured() && !this.paused() && !this.closing() })
