@@ -91,10 +91,10 @@ it('uses one optional Worker for work requiring a checkout and records its repor
   })
   activate()
   await h.runtime.idle()
-  const queued = projects.detail(id)
-  expect(queued.tasks[0]).toMatchObject({ ownerId: owner!.id, status: 'todo', ticketId: expect.any(String) })
-  expect(queued.tickets).toHaveLength(1)
-  const ticketId = queued.tickets[0]!.id
+  const running = projects.detail(id)
+  expect(running.tasks[0]).toMatchObject({ ownerId: owner!.id, status: 'in-progress', ticketId: expect.any(String) })
+  expect(running.tickets).toHaveLength(1)
+  const ticketId = running.tickets[0]!.id
   await h.runTool(`worker-${ticketId}`, 'orchestrator_report', { state: 'ready', summary: '规则测试通过，已核对输出。' })
   await h.runtime.pump()
   await h.runtime.idle()

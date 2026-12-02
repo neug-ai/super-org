@@ -173,13 +173,19 @@ export class ProjectTools {
     this.register(operation('runtime.inspect', '读取真实运行能力、消息通道、格式支持、最近成功发送的实际格式和原生审批限制；不能修改权限或假装已查阅外部文档。', z.strictObject({}), context => ({
       summary: '已读取运行能力', data: host.capabilities(context.channel),
     })))
-    this.register(operation('progress.record', '追加成员报告或当前项目 Agent 实际完成的任务进展。成员明确说明当天暂无进展时，可记录这次更新及其实际卡点。可记录证据和本人上次报告的 corrects。等待依赖时也能记录准备工作。计划或猜测不能当成成果。',
-      ProgressInput.extend({ taskId: id }), (context, { taskId, ...input }) => ({
-        summary: '已记录任务进展。', data: this.projects.recordProgress(context.projectId, taskId, input, {
+    this.register(operation('progress.record', '记录当前成员报告或项目 Agent 实际完成的进展，保留证据与阻塞。当前正文能确认任务已经实际开始或已有成果时传 workStarted=true，保存后可推进至进行中。仅有计划、未开始、等待依赖期间的准备、空链接或未读资料时不传 workStarted。',
+      ProgressInput.extend({ taskId: id }), (context, { taskId, ...input }) => {
+        const progress = this.projects.recordProgress(context.projectId, taskId, input, {
           actorId: context.actorId, messageId: context.messageId, source: context.event && context.actorId ? 'agent' : context.channel.source,
           ...(context.text && !context.event ? { original: context.text } : {}),
-        }),
-      })))
+        })
+        const current = task(context, taskId)
+        const summary = !progress.workStarted ? '已记录任务进展。'
+          : current.status === 'in-progress' ? '已记录实际进展，任务当前为进行中。'
+            : current.status === 'todo' && current.pendingWorkStart ? '已记录实际进展及开工事实，项目或依赖满足后会自动推进。'
+              : '已记录任务进展。'
+        return { summary, data: { ...progress, taskStatus: current.status } }
+      }))
     this.register(operation('tracking.request', '成员明确要求检查并跟进任务进展时，发起指定任务的进展检查。只查状态直接回答；任务指代不清楚时追问。立即通知指定成员用 conversation.mention。只登记检查，不能承诺提醒已送达。',
       z.strictObject({ taskId: id, focus: z.string().trim().max(2000).default('') }), (context, { taskId, focus }) => {
         if (!host.tracking) throw new ProjectError(409, '进展跟进服务尚未启动。')
