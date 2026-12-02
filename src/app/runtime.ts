@@ -275,6 +275,7 @@ export class Runtime extends Service implements SourceHost {
             ? ProjectRepository.nullable().optional().parse(origin.meta.projectRepository) : undefined
           return executor.prepare(ticket, outcome, repository)
         }, emit: event => {
+          if (event.type === 'assignment.started') new Projects(store).recordExecutionStart(event.data.ticketId, event.data.assignmentId)
           if (event.type === 'ticket.reported' || event.type === 'ticket.ended' || event.type === 'assignment.started') this.taskBlocked.observe(event.data.ticketId)
           if (event.type === 'ticket.ended') this.deliveryReady.observe(event.data.ticketId)
           // Notify the main Session only about domain events it did not initiate itself.

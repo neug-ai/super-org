@@ -101,6 +101,7 @@ export const ProgressInput = z.strictObject({
   blocker: z.string().trim().min(1).max(2000).optional(),
   links: z.array(z.url({ protocol: /^https?$/ }).max(2000)).max(10).default([]),
   corrects: id.optional(),
+  workStarted: z.boolean().optional().describe('Use true only for a report of actual work on the task or a result already produced.'),
 })
 export type ProgressInput = z.input<typeof ProgressInput>
 export interface ProgressOrigin { actorId: string | null; source: string; messageId: string; original?: string }
@@ -112,6 +113,7 @@ export function effectiveProgress(entries: readonly TaskProgress[] = []): TaskPr
 export type ProjectTask = Omit<z.output<typeof TaskInput>, 'executionMode'> & {
   id: string; createdAt: string; updatedAt: string; completedAt: string | null; executionMode?: 'manual' | 'agent' | null
   executionStartedAt?: string
+  pendingWorkStart?: string
   deliveryVersion?: number
   reviews?: ProjectReview[]
   reviewOf?: { taskId: string; reviewId: string; version: number }
@@ -369,13 +371,23 @@ export class Projects {
   }
 
   private save(project: Project): ProjectDetail {
+    const at = isoNow()
+    const finished = new Set(project.tasks.filter(task => task.status === 'done').map(task => task.id))
+    for (const task of project.tasks) {
+      if (!task.pendingWorkStart) continue
+      if (task.status !== 'todo' || project.status === 'archived') { delete task.pendingWorkStart; continue }
+      if (project.status !== 'active' || task.blockedBy.some(id => !finished.has(id))) continue
+      const report = task.progress?.find(entry => entry.id === task.pendingWorkStart)
+      delete task.pendingWorkStart
+      if (report?.workStarted) this.markStarted(task, report.at, at)
+    }
     project.revision++
-    project.updatedAt = isoNow()
+    project.updatedAt = at
     this.store.set(KV.projects.project(project.id), project)
     return this.detail(project.id)
   }
 
-  /** Append evidence without altering execution, acceptance, or dependency state. */
+  /** Append facts and apply an authorized report of actual work when the task can advance. */
   recordProgress(projectId: string, taskId: string, input: ProgressInput, origin: ProgressOrigin, reportedFor?: string | null): TaskProgress {
     return this.store.atomic(() => {
       const project = this.require(projectId)
@@ -399,9 +411,15 @@ export class Projects {
         !project.memberIds.includes(reportedFor) || !this.store.get(KV.projects.member(reportedFor))))
         throw new ProjectError(400, '请为代录进展选择当前项目成员。')
       const subject = reportedFor === undefined ? prior?.reportedFor : reportedFor
-      const record: TaskProgress = { ...value, ...origin, id, author: member ? member.name : '本地操作者', at: isoNow(),
+      const { workStarted, ...facts } = value
+      const confirmsStart = workStarted === true && task.status === 'todo' && !task.reviewOf && task.executionMode !== 'agent' &&
+        (origin.actorId === null ? !subject || task.ownerId === subject : task.ownerId === origin.actorId)
+      const record: TaskProgress = { ...facts, ...origin, id, author: member ? member.name : '本地操作者', at: isoNow(),
+        ...(confirmsStart && { workStarted: true }),
         ...(subject && { reportedFor: subject }) }
       history.push(record)
+      if (confirmsStart) task.pendingWorkStart = record.id
+      else if (prior?.id === task.pendingWorkStart) delete task.pendingWorkStart
       this.save(project)
       return record
     })
@@ -465,6 +483,31 @@ export class Projects {
     if (project.status !== 'active' || task.status !== 'todo')
       throw new ProjectError(409, '只有已开工项目中的待办任务可以登记开工。')
     return this.change(projectId, { revision, change: { kind: 'task-status', id: taskId, status: 'in-progress' } })
+  }
+
+  private markStarted(task: ProjectTask, startedAt: string, updatedAt: string): void {
+    task.status = 'in-progress'
+    task.executionStartedAt = startedAt
+    task.updatedAt = updatedAt
+  }
+
+  /** For tasks queued while still To do, use the start of their own worker assignment as evidence. */
+  recordExecutionStart(ticketId: string, assignmentId: string): void {
+    this.store.atomic(() => {
+      const ticket = this.store.tickets.get(ticketId)
+      const assignment = ticket?.assignments.find(item => item.id === assignmentId && item.state === 'running')
+      if (!ticket || !assignment?.startedAt) return
+      const trigger = this.store.triggers.get(ticket.origin.triggerId)
+      const projectId = trigger?.meta.projectId
+      const taskId = trigger?.meta.projectTaskId
+      if (typeof projectId !== 'string' || typeof taskId !== 'string') return
+      const project = this.store.get(KV.projects.project(projectId))
+      if (project?.status !== 'active') return
+      const task = project.tasks.find(item => item.id === taskId)
+      if (task?.status !== 'todo' || !task.executionStartedAt || task.ticketId !== ticketId) return
+      this.markStarted(task, assignment.startedAt, isoNow())
+      this.save(project)
+    })
   }
 
   private advanceDelivery(project: Project, task: ProjectTask): void {
@@ -685,6 +728,10 @@ export class Projects {
             project.tasks.some(item => item.status !== 'todo' && item.status !== 'cancelled' && item.blockedBy.includes(task.id)))
             throw new ProjectError(409, 'Move dependent tasks back to To do before reopening this task')
           if (current) {
+            if (current.pendingWorkStart && (task.status !== current.status ||
+                task.ownerId !== current.ownerId || task.executionMode !== current.executionMode ||
+                task.title !== current.title || task.description !== current.description))
+              delete current.pendingWorkStart
             // New assignments replace the historical mode and its overloaded owner field.
             if (value.executionMode === undefined) delete current.executionMode
             Object.assign(current, task)

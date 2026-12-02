@@ -326,6 +326,41 @@ it('imports a Mission Control snapshot atomically and skips previously imported 
   } finally { db.close() }
 })
 
+it('releases recorded work starts when the prerequisite passes review and keeps plans and other members’ reports separate', async () => {
+  const h = host = await startRuntime()
+  const projects = new Projects(h.runtime.store)
+  const { id } = projects.create(ProjectInput.parse({ name: 'Research' }))
+  const change = (change: ProjectChange['change']) =>
+    projects.change(id, ProjectChange.parse({ revision: projects.detail(id).revision, change }))
+  const owner = change({ kind: 'new-member', value: { name: 'Owner', accounts: [] } }).members[0]!
+  const other = change({ kind: 'new-member', value: { name: 'Other', accounts: [] } }).members.find(person => person.name === 'Other')!
+  const upstream = change({ kind: 'task', value: { title: 'Supply benchmark input' } }).tasks.at(-1)!
+  const downstream = change({ kind: 'task', value: { title: 'Analyze results', ownerId: owner.id, blockedBy: [upstream.id] } }).tasks.at(-1)!
+  const planned = change({ kind: 'task', value: { title: 'Write the next report', ownerId: owner.id } }).tasks.at(-1)!
+  const read = (taskId: string) => projects.detail(id).tasks.find(task => task.id === taskId)!
+  const progress = (taskId: string, body: object) => h.api('POST', `projects/${id}/tasks/${taskId}/progress`, body)
+  expect(await progress(planned.id, { messageId: 'planned', summary: 'Will write the report tomorrow', reportedFor: owner.id })).toMatchObject({ status: 200 })
+  expect(await progress(planned.id, { messageId: 'other-report', summary: 'Checked supporting data',
+    reportedFor: other.id, workStarted: true })).toMatchObject({ status: 200 })
+  expect(read(planned.id).status).toBe('todo')
+  expect(read(planned.id).pendingWorkStart).toBeUndefined()
+  const actual = { messageId: 'actual', summary: 'Analyzed the first available results', reportedFor: owner.id, workStarted: true }
+  expect(await progress(downstream.id, actual)).toMatchObject({ status: 200, body: { workStarted: true } })
+  expect(await progress(downstream.id, actual)).toMatchObject({ status: 200 })
+  expect(read(downstream.id)).toMatchObject({ status: 'todo', pendingWorkStart: expect.any(String), progress: [{ workStarted: true }] })
+  expect(await h.api('POST', `projects/${id}/tasks/${upstream.id}/deliveries`, { messageId: 'input', summary: 'Input exported' })).toMatchObject({ status: 200 })
+  await h.runtime.idle()
+  expect(read(upstream.id).status).toBe('in-review')
+  expect(read(downstream.id).status).toBe('todo')
+  await decideCurrent(h, id, upstream.id)
+  expect(read(downstream.id)).toMatchObject({ status: 'in-progress', executionStartedAt: expect.any(String), blockedBy: [upstream.id] })
+  expect(read(downstream.id).pendingWorkStart).toBeUndefined()
+  expect(read(downstream.id).reviews).toBeUndefined()
+  change({ kind: 'task-status', id: downstream.id, status: 'todo' })
+  expect(await progress(downstream.id, actual)).toMatchObject({ status: 200 })
+  expect(read(downstream.id).status).toBe('todo')
+})
+
 it('dispatches a project task through the runtime and returns the ticket question and result to the task', async () => {
   const h = host = await startRuntime()
   const created = await h.api('POST', 'projects', { name: 'Pilot' })
@@ -362,6 +397,7 @@ it('dispatches a project task through the runtime and returns the ticket questio
   expect(await run()).toMatchObject({ status: 409 })
   expect(h.runtime.store.tickets.list()).toHaveLength(1)
   await h.runtime.idle()
+  expect((await h.api('GET', path)).body.tasks).toEqual([expect.objectContaining({ status: 'in-progress' })])
   const worker = `worker-${ticketId}`
   await h.runTool(worker, 'orchestrator_report', { state: 'progress', summary: 'Sample located', human_action: 'Which baseline applies?' })
   expect((await h.api('GET', path)).body.tickets).toEqual([expect.objectContaining({ question: 'Which baseline applies?' })])

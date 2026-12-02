@@ -435,7 +435,7 @@ it('continues DingTalk conversation, reads local knowledge, and retains project 
 })
 
 it('reads quoted DingTalk files and native documents with the sender access, and records only supported progress', async () => {
-  const { h, projects, task, id, propose } = await pilot()
+  const { h, projects, task, id, propose, change, member } = await pilot()
   const send = vi.fn()
   let bot: DingTalk
   const kind = dingTalkKind(async message => { send(message) }, { document: () => bot.linkedDocumentReader('test-corp') })
@@ -552,6 +552,22 @@ it('reads quoted DingTalk files and native documents with the sender access, and
     const missingScope = await post('missing-scope', title, link('workflow'))
     expect(missingScope?.reply).toContain('钉钉应用尚未开通成员信息读权限')
     expect(http).toHaveBeenCalledTimes(authorizedReads + 1)
+    change({ kind: 'project', value: { name: '2048 事件验收', status: 'active' } })
+    const writing = change({ kind: 'task', value: { title: '撰写数据分析痛点说明', ownerId: member.id } }).tasks.at(-1)!
+    propose.mockImplementationOnce(async prompt => {
+      expect(contextOf(prompt).reference.documents).toMatchObject([{ resolution: 'deployment', error: expect.stringContaining('成员信息读权限') }])
+      expect(prompt).toContain('成员正文已说明实际做了什么或已产出什么时，照常登记')
+      return { calls: [call('progress.record', { taskId: writing.id, summary: '负责人已整理数据分析痛点说明文档。',
+        links: [link('workflow')], workStarted: true })], reply: '' }
+    }).mockImplementationOnce(async prompt => {
+      expect(contextOf(prompt).previousSteps[0].results[0].data).toMatchObject({ workStarted: true, taskStatus: 'in-progress' })
+      return done('已记录你整理好的文档，任务已更新为进行中。')
+    })
+    const tracked = await post('written-work-no-scope', `数据分析痛点问题已经整理好相关文档，${link('workflow')} 更新状态。`)
+    expect(tracked?.reply).toContain('任务已更新为进行中')
+    expect(tracked?.reply).toContain('钉钉应用尚未开通成员信息读权限')
+    expect(projects.detail(id).tasks.at(-1)).toMatchObject({ status: 'in-progress', progress: [{ actorId: member.id,
+      summary: '负责人已整理数据分析痛点说明文档。', links: [link('workflow')], workStarted: true }] })
     expect(projects.detail(id).tickets).toEqual([])
   } finally { callback.mockRestore(); ack.mockRestore() }
 })

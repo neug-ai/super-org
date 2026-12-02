@@ -705,12 +705,15 @@ function ProjectWorkspace({ t, call, id, directory, openTicket, changed, directo
       await call('POST projects/:id/tasks/:taskId/progress', { id, taskId: editor.task.id,
         body: { messageId: field(data, 'messageId'), summary: field(data, 'summary'), blocker: field(data, 'blocker') || undefined,
           links: field(data, 'links').split(/\s+/).filter(Boolean), corrects: editor.entry?.id,
+          ...(data.has('workStarted') && { workStarted: true }),
           ...(data.has('reportedFor') && { reportedFor: optional(data, 'reportedFor') }) } })
       await reload()
     }}>
       <p>{editor.task.title}</p>
       <Field label={t('project.tracking.summary')}><textarea className="dt-textarea" name="summary" required maxLength={4000} rows={4}
         defaultValue={editor.entry?.summary} /></Field>
+      {editor.task.status === 'todo' && !editor.task.reviewOf && editor.task.executionMode !== 'agent' &&
+        <label><input type="checkbox" name="workStarted" defaultChecked={editor.entry?.workStarted} /> {t('project.tracking.workStarted')}</label>}
       <Field label={t('project.tracking.blocker')}><textarea className="dt-textarea" name="blocker" maxLength={2000} rows={2}
         defaultValue={editor.entry?.blocker} /></Field>
       <Field label={t('project.deliveryLinks')}><textarea className="dt-textarea" name="links" rows={2} defaultValue={editor.entry?.links.join('\n')} /></Field>

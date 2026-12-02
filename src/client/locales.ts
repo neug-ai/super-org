@@ -247,6 +247,7 @@ const TEXT = {
   'project.dailyProgress.evening': ['下班前进展提醒时间', 'End-of-day progress reminder time'],
   'project.dailyProgress.member': ['代录成员（可选）', 'Record for a member (optional)'],
   'project.dailyProgress.reportedFor': ['代 {member} 记录', 'Recorded for {member}'],
+  'project.tracking.workStarted': ['这项任务已实际开始', 'Work on this task has started'],
   'project.tracking.schedule': ['自动检查任务进展', 'Automatically check task progress'],
   'project.tracking.scheduleHelp': ['项目推进中时，按工作日时间表检查任务，由 Agent 判断是否值得跟进。', 'On active projects, check on weekdays and let the Agent decide if a follow-up is useful.'],
   'project.tracking.zone': ['项目时区', 'Project time zone'],
