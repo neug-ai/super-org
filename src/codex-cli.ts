@@ -12,6 +12,7 @@ import { lockSync } from 'proper-lockfile'
 import { z } from 'zod'
 import { Runtime } from './app/runtime.ts'
 import { projectHttpServer, type ProjectPublicAccess } from './app/http.ts'
+import { projectPreviewOptions, watchProjectPreview } from './app/project-preview.ts'
 import { Store } from './app/store.ts'
 import { ProjectChange, ProjectRepository, Projects } from './app/projects.ts'
 import { KV } from './kv.ts'
@@ -59,7 +60,8 @@ function projectPublicAccess(localPort: number): { port: number; access: Project
   return { port: port.data, access: { origin, username, password } }
 }
 
-async function startProjects(stateDir: string, port: number, previewIp: string | undefined): Promise<void> {
+async function startProjects(stateDir: string, port: number, preview: ReturnType<typeof projectPreviewOptions>): Promise<void> {
+  const previewIp = process.env.SUPERAGENT_PROJECT_PREVIEW_IP?.trim()
   const previewInterface = previewIp && Object.values(networkInterfaces()).flat()
     .find(info => info?.family === 'IPv4' && !info.internal && info.address === previewIp)
   if (previewIp && !previewInterface)
@@ -67,7 +69,7 @@ async function startProjects(stateDir: string, port: number, previewIp: string |
   const lan = process.env.SUPERAGENT_PROJECT_PREVIEW_LAN?.trim()
   if (lan && lan !== '0' && lan !== '1') throw new Error('Set SUPERAGENT_PROJECT_PREVIEW_LAN to 0 or 1')
   let previewNetwork: BlockList | undefined
-  if (lan === '1') {
+  if (lan === '1' && !preview) {
     if (!previewInterface || !previewInterface.cidr)
       throw new Error('Set SUPERAGENT_PROJECT_PREVIEW_IP to an interface with an IPv4 subnet before enabling LAN access')
     const prefix = Number(previewInterface.cidr.split('/')[1])
@@ -82,10 +84,12 @@ async function startProjects(stateDir: string, port: number, previewIp: string |
   mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const release = lockSync(stateDir)
   let store: Store | undefined
+  let closePreview: (() => Promise<void>) | undefined
   const servers: Server[] = []
   let stopping: Promise<void> | undefined
   const stop = async () => {
     try {
+      await closePreview?.()
       await Promise.all(servers.filter(server => server.listening).map(server => new Promise<void>(resolve => server.close(() => resolve()))))
     }
     finally { try { store?.close() } finally { release() } }
@@ -101,6 +105,7 @@ async function startProjects(stateDir: string, port: number, previewIp: string |
         server.listen(listener.port, listener.address, () => { server.off('error', reject); resolve() })
       })
     }
+    if (preview) closePreview = watchProjectPreview(store, port, preview, log)
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => { void shutdown() })
     for (const listener of listeners) {
       if (listener.publicAccess) console.log(`Project HTTPS proxy upstream at 127.0.0.1:${listener.port} for ${listener.publicAccess.origin.origin}/orchestrator/projects`)
@@ -146,8 +151,9 @@ async function main(): Promise<void> {
   }
   const stateDir = resolve(process.env.SUPERAGENT_STATE_DIR ?? './state-codex')
   const port = z.coerce.number().int().min(1).max(65535).parse(process.env.SUPERAGENT_PORT ?? 3082)
+  const preview = projectPreviewOptions(process.env)
   if (projectsOnly) {
-    try { await startProjects(stateDir, port, process.env.SUPERAGENT_PROJECT_PREVIEW_IP?.trim()); return }
+    try { await startProjects(stateDir, port, preview); return }
     catch (error) { throw new Error(`Setup: Project management could not start. ${error instanceof Error ? error.message : String(error)}`, { cause: error }) }
   }
   const remoteReview = projectReviewListener(port)
@@ -262,10 +268,12 @@ async function main(): Promise<void> {
   let feishuPolling: Promise<unknown> | undefined
   let stopping: Promise<void> | undefined
   let reviewServer: Server | undefined
+  let closePreview: (() => Promise<void>) | undefined
   const stop = () => stopping ??= (async () => {
     robot?.stop()
     githubController.abort()
     if (reviewServer?.listening) await new Promise<void>(resolve => reviewServer!.close(() => resolve()))
+    await closePreview?.()
     await githubPolling
     const stopped = runtime?.stop()
     await harness.close()
@@ -304,6 +312,7 @@ async function main(): Promise<void> {
         github: { ...policy.sources.github, allowed } } }, runtime.store.blockRevision('policy'), 'sync')
     }
     await harness.listen()
+    if (preview) closePreview = watchProjectPreview(runtime.store, port, preview, log)
     if (remoteReview) {
       const server = reviewServer = projectHttpServer(runtime.store, remoteReview.port, remoteReview.address, {
         ...remoteReview, reviewAccess: { service: runtime.projectReviews, memberId: remoteReview.memberId },
