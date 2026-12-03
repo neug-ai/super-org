@@ -57,7 +57,7 @@ App 模式需要对读取的仓库安装应用。首次启动可以用 `SUPERAGE
 
 ## 项目管理入口
 
-默认仅本机。独立项目管理模式可用 `SUPERAGENT_PROJECT_PREVIEW_IP` 指定本机网卡 IPv4，配合 `SUPERAGENT_PROJECT_PREVIEW_LAN=1` 允许同网段访问。设回 `0` 并重启恢复本机限制。
+默认仅本机。完整服务和独立项目管理模式均可用 `SUPERAGENT_PROJECT_PREVIEW_INTERFACES` 指定受信任的网卡，例如 `en1`，多个名称用逗号分隔。项目面板自动跟随这些网卡的 IPv4 地址，换地址后在浏览器使用新 IP 即可，无需重启。独立模式也可用 `SUPERAGENT_PROJECT_PREVIEW_IP` 指定固定 IPv4。网卡名称和固定 IP 两种设置只能选一种。配合 `SUPERAGENT_PROJECT_PREVIEW_LAN=1` 允许同网段访问。设回 `0` 并重启恢复本机限制。
 
 设置 `SUPERAGENT_PROJECT_PUBLIC_ENABLED=1`、`SUPERAGENT_PROJECT_PUBLIC_ORIGIN=https://projects.example.com`，并用 `SUPERAGENT_PROJECT_PUBLIC_USER` 和 `SUPERAGENT_PROJECT_PUBLIC_PASSWORD` 配置账号和至少 16 字符的密码。HTTPS 反向代理指向 `127.0.0.1:3092` 或 `SUPERAGENT_PROJECT_PUBLIC_PORT` 配置的专用端口，保留外部 Host 和浏览器 Origin，并由代理设置 `X-Forwarded-Proto: https`。以 `--projects-only` 启动时，该登录账号具有项目编辑权限，交付和验收只供查看。
 
