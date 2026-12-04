@@ -159,6 +159,7 @@ async function main(): Promise<void> {
   const remoteReview = projectReviewListener(port)
   const clientId = process.env.DINGTALK_CLIENT_ID || process.env.DINGTALK_APP_KEY
   const clientSecret = process.env.DINGTALK_CLIENT_SECRET || process.env.DINGTALK_APP_SECRET
+  const proactiveMention = z.enum(['group-api', 'card']).optional().parse(process.env.DINGTALK_PROACTIVE_MENTION?.trim() || undefined)
   if (!!clientId !== !!clientSecret) throw new Error('Set both DINGTALK_CLIENT_ID and DINGTALK_CLIENT_SECRET for DingTalk delivery')
   const intakeGroup = process.env.DINGTALK_OPEN_CONVERSATION_ID?.trim() || undefined
   const projectId = process.env.DINGTALK_PROJECT_ID?.trim() || undefined
@@ -297,7 +298,7 @@ async function main(): Promise<void> {
       const intake = dingTalkProjectIntake(new Projects(runtime.store), runtime.projectPlanning, intakeGroup, runtime.projectAgent)
       // Construct the transport before startup recovery can submit a worker delivery.
       robot = new DingTalk(runtime.context(kind), { clientId, clientSecret }, log, fetch,
-        process.env.DINGTALK_CARD_TEMPLATE_ID, process.env.DINGTALK_ROBOT_NAME, intake)
+        process.env.DINGTALK_CARD_TEMPLATE_ID, process.env.DINGTALK_ROBOT_NAME, intake, proactiveMention)
     }
     await runtime.ready
     if (!runtime.configured()) throw new Error(`Setup: ${runtime.setupProblem?.detail ?? 'not configured'}`)

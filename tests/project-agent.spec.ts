@@ -865,7 +865,7 @@ it('reads native, captioned and quoted DingTalk images through the shared attach
     expect(mentioned).toMatchObject([{ text: rich?.reply, channel: { address: {
       conversationId: 'test-group', mentionUserId: 'assignee', mentionUserName: '李顺阳', projectRecipientId: assignee.id,
     } } }])
-    expect(mentioned[0]?.channel.address.triggerId).toBeUndefined()
+    expect(mentioned[0]?.channel.address.triggerId).toBeTruthy()
     const nativePayloads = sendToDingTalk.mock.calls.map(([request]) => JSON.parse(String(request?.body))).filter(payload => payload.at)
     expect(nativePayloads).toMatchObject([{ msgtype: 'text', text: { content: expect.stringContaining('@assignee 请核对截图里的测试画面。') },
       at: { atUserIds: ['assignee'] } }])

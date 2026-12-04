@@ -10,13 +10,14 @@ import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
 import { initializeProjectConversationSearch, PROJECT_CONVERSATION_INDEXES, refreshProjectConversationSearch } from './project-conversation-history.ts'
+import type { SourceDelivery } from '../sources/kind.ts'
 
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
 /** Why a message was dropped: its conversation can never receive it (`channelGone`), or its Source no longer listens to it (`channelIgnored`). */
-export type DropReason = 'channelGone' | 'channelIgnored' | 'obsolete'
+export type DropReason = 'channelGone' | 'channelIgnored' | 'obsolete' | NonNullable<SourceDelivery['notDelivered']>
 /** Outbound message receipt tracked in the outbox from the moment it is queued (`pending`, `sent`, or `dropped`); delivery attempt counts live on its `reply` effect. */
-export interface Receipt extends OutboundMessage { nativeMessageId?: string; nativeMention?: boolean; status: ReplyStatus; dropped?: { at: string; reason: DropReason } }
+export interface Receipt extends OutboundMessage, Omit<SourceDelivery, 'notDelivered'> { status: ReplyStatus; dropped?: { at: string; reason: DropReason } }
 /** A dropped outbound message receipt, with the timestamp and reason it was dropped. */
 export type Dropped = Receipt & { dropped: { at: string; reason: DropReason } }
 /** Saved settings snapshot with the policy version and ticket notifications it produced (`internal` saves have no origin). */
@@ -328,8 +329,8 @@ export class Store implements Repositories {
      * Marks a pending receipt as sent or dropped (with drop reason and timestamp), recreating the receipt if the message
      * was withdrawn while being sent so its ID cannot be queued again.
      */
-    settle: (message: OutboundMessage, outcome: 'sent' | DropReason, delivery?: Pick<Receipt, 'nativeMessageId' | 'nativeMention'>): void => {
-      const settled = outcome === 'sent' ? { status: 'sent', ...delivery } : { status: 'dropped', dropped: { at: new Date().toISOString(), reason: outcome } }
+    settle: (message: OutboundMessage, outcome: 'sent' | DropReason, delivery?: Omit<SourceDelivery, 'notDelivered'>): void => {
+      const settled = outcome === 'sent' ? { ...delivery, status: 'sent' } : { ...delivery, status: 'dropped', dropped: { at: new Date().toISOString(), reason: outcome } }
       const { id } = message
       const settle = () => {
         const updated = this.db.prepare("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")

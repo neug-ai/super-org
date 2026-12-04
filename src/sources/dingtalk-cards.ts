@@ -217,6 +217,14 @@ export function bindDingTalkReply(context: SourceContext, message: OutboundMessa
   return { ...message, channel: { ...message.channel, thread: `dingtalk:${card.conversationId}`,
     address: { ...message.channel.address, conversationId: card.conversationId, triggerId: card.triggerId, cardId: id } } }
 }
+/** Carries the response status so targeted delivery can distinguish rejection from an uncertain send. */
+export class DingTalkDeliveryError extends Error {
+  constructor(readonly status: number) {
+    super(`DingTalk rejected the delivery request (HTTP ${status})`)
+  }
+  get rejected(): boolean { return this.status >= 400 && this.status < 500 && this.status !== 408 && this.status !== 409 }
+}
+
 /** Creates AI receipts/feedback cards whose summary carries the task reference for native quoted replies. */
 export class DingTalkCards {
   constructor(private readonly context: SourceContext, private readonly templateId: string,
@@ -229,9 +237,11 @@ export class DingTalkCards {
       headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': await this.token() },
       body: JSON.stringify(body),
     })
-    if (!response.ok) throw new Error(`DingTalk card delivery failed (HTTP ${response.status}); check template and card permissions`)
-    const payload = await response.json() as { code?: string; success?: boolean; result?: { deliverResults?: { success?: boolean }[] } }
-    if (payload.code || payload.success === false) throw new Error('DingTalk card delivery was rejected; check template and card permissions')
+    if (!response.ok) throw new DingTalkDeliveryError(response.status)
+    const payload = await response.json() as { code?: string; success?: boolean; result?: { outTrackId?: string;
+      deliverResults?: { spaceId?: string; spaceType?: string; success?: boolean; carrierId?: string }[] } }
+    if (payload.success === false && !payload.code?.includes('duplicate')) throw new DingTalkDeliveryError(400)
+    if (payload.code) throw new Error('DingTalk card delivery returned an unexpected result')
     return payload
   }
 
@@ -247,16 +257,20 @@ export class DingTalkCards {
 
   /** Proactive notices have no inbound message to bind to a reply card. */
   async sendMentionNotice(messageId: string, target: { conversationId: string; robotCode: string; userId: string; name: string },
-    content: { title: string; text: string }): Promise<void> {
+    content: { title: string; text: string }): Promise<string | undefined> {
+    const outTrackId = key('dingtalk-mention-notice', messageId)
     const payload = await this.createGroupCard({
-      outTrackId: key('dingtalk-mention-notice', messageId),
+      outTrackId,
       cardData: { cardParamMap: { title: content.title, markdown: content.text, status: '完成', flowStatus: '3', replyHint: '' } },
     }, this.templateId, target.conversationId, target.robotCode, { [target.userId]: target.name })
     // The request names one delivery space. HTTP success alone does not confirm group delivery.
     const results = payload.result?.deliverResults
-    if (!payload.success || results?.length !== 1 || !results[0]?.success) {
-      throw new Error('DingTalk did not accept the mention card for the project group')
-    }
+    if (!payload.success || (payload.result?.outTrackId && payload.result.outTrackId !== outTrackId) || results?.length !== 1 ||
+      results[0]?.spaceId !== target.conversationId || (results[0].spaceType && results[0].spaceType !== 'IM_GROUP'))
+      throw new Error('DingTalk returned no matching group delivery result')
+    if (results[0].success === false) throw new DingTalkDeliveryError(400)
+    if (results[0].success !== true) throw new Error('DingTalk returned an incomplete group delivery result')
+    return results[0].carrierId || outTrackId
   }
 
   /** Called in the same transaction as intake; no model call or remote API delays the receive ACK. */
