@@ -79,13 +79,16 @@ export class ProjectChannels {
     if (!member) throw new ProjectError(404, '请提供当前项目中可识别的成员。')
     const target = this.target(project, member, channel.source)
     if (!target) throw new ProjectError(409, `「${member.name}」尚未绑定当前平台的可用账号，无法原生 @。`)
+    if (target.source === 'dingtalk' && channel.address.triggerId)
+      return { ...target, address: { ...target.address, triggerId: channel.address.triggerId } }
     return target
   }
 
   forNotice(project: Project, recipient?: Member, preferred?: string): ChannelRef | undefined {
     const target = (recipient && this.target(project, recipient, preferred)) || this.target(project, undefined, preferred) ||
       (recipient && this.target(project, recipient, preferred, true)) || this.target(project, undefined, preferred, true)
-    return target && { ...target, address: { ...target.address, projectNotice: 'true' } }
+    return target && { ...target, address: { ...target.address, projectNotice: 'true',
+      ...(recipient && target.source === 'dingtalk' && { projectRecipientId: recipient.id, mentionUserName: recipient.name, mentionPolicy: 'prefer' }) } }
   }
 
   obsolete(message: OutboundMessage): boolean {
@@ -96,6 +99,7 @@ export class ProjectChannels {
     if (!project || project.status === 'archived' || !this.matches(project, message.channel)) return true
     if (!memberId) return false
     const member = project.memberIds.includes(memberId) && this.store.get(KV.projects.member(memberId))
+    if (address.mentionPolicy === 'prefer' && !address.mentionUserId) return !member
     const current = member && this.target(project, member, message.channel.source, true)
     return !current || current.address.mentionUserId !== address.mentionUserId
   }

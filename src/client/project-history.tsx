@@ -88,6 +88,7 @@ function EventInspector({ item, t, taskName, openCause }: { item: Entry; t: T; t
       <h4>{title}</h4>
       <div className="dt-project-meta">
         <Tag tone={status.tone}>{status.label}</Tag>{item.event.taskId && <span>{taskName(item.event.taskId)}</span>}
+        {item.delivery?.mentionStatus && <Tag>{t(`project.notification.mention.${item.delivery.mentionStatus}`)}</Tag>}
       </div>
     </header>
     {summary && summary !== title && <MarkdownContent t={t} text={summary} />}
@@ -97,6 +98,7 @@ function EventInspector({ item, t, taskName, openCause }: { item: Entry; t: T; t
       {outcome.provider && <span className="dt-hint">{outcome.provider}</span>}
     </div>}
     {item.delivery?.failure && <p className="dt-error">{item.delivery.failure}</p>}
+    {item.delivery?.mentionReason && <p className="dt-hint">{t(`project.notification.mentionReason.${item.delivery.mentionReason}`)}</p>}
     {item.delivery?.dropped && <p className="dt-hint">{t(`project.tracking.drop.${item.delivery.dropped.reason}`)}</p>}
     {item.reason && outcome?.suggestion && item.reason !== summary && <p className="dt-hint">{item.reason}</p>}
     {item.decisions.map(decision => <details className="dt-history-detail-block" key={decision.id}>
@@ -244,13 +246,17 @@ function Notifications({ t, records, filter, setFilter, taskName, total }: { t: 
         <span className="dt-history-record-icon"><Icon name="message" /></span>
         <div>
           <div className="dt-project-meta"><Tag tone={deliveryTone[item.status]}>{t(`project.notification.${item.status}`)}</Tag>
-            {item.nativeMention !== undefined && <Tag tone={item.nativeMention ? 'success' : 'warning'}>{t(item.nativeMention ? 'project.notification.nativeMention' : 'project.notification.textMention')}</Tag>}
+            {item.mentionStatus && <Tag tone={item.mentionStatus === 'requested' ? 'outline' : 'warning'}>{t(`project.notification.mention.${item.mentionStatus}`)}</Tag>}
+            {!item.mentionStatus && item.nativeMention !== undefined && <Tag tone={item.nativeMention && item.source !== 'dingtalk' ? 'success' : 'warning'}>
+              {t(!item.nativeMention ? 'project.notification.textMention' : item.source === 'dingtalk' ? 'project.notification.mention.legacy' : 'project.notification.nativeMention')}
+            </Tag>}
             <span>{item.source}</span>{item.origin.taskId && <strong>{taskName(item.origin.taskId)}</strong>}</div>
           <details className="dt-history-message"><summary>{item.text.split('\n').find(line => line.trim())?.trim() || t('project.eventEvidence')}</summary>
             <MarkdownContent t={t} text={item.text} />
-            <p className="dt-project-meta">{item.format} · <code>{item.id}</code>{item.origin.eventId && <> · <code>{item.origin.eventId}</code></>}</p>
+            <p className="dt-project-meta">{item.format}{item.transport && <> · {item.transport}</>} · <code>{item.id}</code>{item.origin.eventId && <> · <code>{item.origin.eventId}</code></>}</p>
           </details>
           {item.failure && <p className="dt-error">{item.failure}</p>}
+          {item.mentionReason && <p className="dt-hint">{t(`project.notification.mentionReason.${item.mentionReason}`)}</p>}
           {item.dropped && <p className="dt-hint">{t(`project.tracking.drop.${item.dropped.reason}`)}</p>}
         </div>
       </li>)}</ul>}

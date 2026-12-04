@@ -47,7 +47,15 @@ export interface SourcePolicyPart<P extends Record<string, unknown>> {
 export interface ChannelLink { url: string; label: Localized; triggerId?: string }
 export type ChannelLinks = Partial<Pick<Deployment, 'repository' | 'feishu'>>
 /** Outbound messaging adapter for a source kind's threads. */
-export interface SourceDelivery { nativeMessageId?: string; nativeMention?: boolean }
+export interface SourceDelivery {
+  nativeMessageId?: string
+  nativeMention?: boolean
+  transport?: string
+  providerReceiptId?: string
+  mentionStatus?: 'requested' | 'text' | 'unavailable' | 'unknown'
+  mentionReason?: 'accountUnavailable' | 'transportUnavailable' | 'providerRejected'
+  notDelivered?: 'mentionUnavailable' | 'deliveryUnknown'
+}
 export interface SourceChannel<C> {
   formats?: readonly ('text' | 'markdown')[]
   transports?: readonly string[]

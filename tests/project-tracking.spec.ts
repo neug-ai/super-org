@@ -11,7 +11,7 @@ import { Store } from '../src/app/store.ts'
 import { inWorkingHours, TrackingSchedule, trackingSlots } from '../src/app/tracking-schedule.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { KV } from '../src/kv.ts'
-import { DingTalk, dingTalkKind, dingTalkProjectIntake, dingTalkRoute } from '../src/sources/dingtalk.ts'
+import { DingTalk, dingTalkKind, dingTalkProjectIntake, dingTalkRoute, type DingTalkProactiveMention } from '../src/sources/dingtalk.ts'
 import { deferred } from './fixtures/async.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
@@ -34,7 +34,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function pilot(start: string, configure = true) {
+async function pilot(start: string, configure = true, proactiveMention: DingTalkProactiveMention = 'group-api') {
   const propose = vi.fn(async (_prompt: string): Promise<unknown> => done())
   const h = host = await startRuntime(undefined, undefined, undefined, undefined, undefined, { name: 'Tracking Agent', propose })
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
@@ -76,7 +76,7 @@ async function pilot(start: string, configure = true) {
   const ack = vi.spyOn(DWClient.prototype, 'socketCallBackResponse').mockImplementation(() => {})
   const connect = vi.spyOn(DWClient.prototype, 'connect').mockImplementation(async () => {})
   bot = new DingTalk(runtime.context(kind), { clientId: 'fixture-id', clientSecret: 'fixture-secret' }, log, http as typeof fetch,
-    undefined, undefined, dingTalkProjectIntake(projects, runtime.projectPlanning, undefined, runtime.projectAgent))
+    undefined, undefined, dingTalkProjectIntake(projects, runtime.projectPlanning, undefined, runtime.projectAgent), proactiveMention)
   const say = (messageId: string, text: string, senderStaffId = 'alice', conversationId = group, quote?: string) => receive({
     headers: { messageId }, data: JSON.stringify({ msgId: messageId, conversationId, conversationType: '2', isInAtList: true,
       senderStaffId, senderCorpId: corpId, chatbotUserId: 'fixture-bot', robotCode: 'fixture-robot', msgtype: 'text',
@@ -136,7 +136,7 @@ it('follows up through the Mock DingTalk callback, records the quoted reply and 
   await say('ping', 'C 那边麻烦帮我问一声。')
   await runtime.idle()
   expect(events('tracking.ping.requested')).toHaveLength(1)
-  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.stringContaining('oapi.dingtalk.com') }])
+  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.stringContaining('/robot/groupMessages/send') }])
   const quote = send()[0]!.content
   expect(quote).toContain(task.id.slice(0, 8))
   await say('reply', ready, 'carol', group, quote)
@@ -149,7 +149,9 @@ it('follows up through the Mock DingTalk callback, records the quoted reply and 
   const history = await h.api('GET', `projects/${id}/history`)
   expect(history.body).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
     origin: { projectId: id, eventId: events('tracking.ping.requested')[0]!.id, taskId: task.id } })]) })
-  expect(history.body).toMatchObject({ entries: expect.arrayContaining([expect.objectContaining({ delivery: { status: 'sent', nativeMention: true } })]) })
+  expect(history.body).toMatchObject({ entries: expect.arrayContaining([expect.objectContaining({ delivery: expect.objectContaining({
+    status: 'sent', mentionStatus: 'requested', transport: 'application-group-api',
+  }) })]) })
   await advance('16:00')
   expect(events('tracking.check.resolved').map(event => event.data)).toMatchObject([{ state: 'quiet' }, { state: 'queued' }])
   expect(events('progress.recorded')).toHaveLength(1)
@@ -179,7 +181,7 @@ it('uses a configurable project clock with zero inbound messages and reads subse
   await advance('10:01')
   runtime.projectTracking.recover(); runtime.projectTracking.recover(); await runtime.idle()
   expect(events('tracking.check.due')).toHaveLength(1)
-  expect(send()).toEqual([{ mentions: undefined, content: expect.stringContaining(`请 丙 查看\n\n「${task.title}」`),
+  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(`请 丙 查看\n\n「${task.title}」`),
     url: 'https://api.dingtalk.com/v1.0/robot/groupMessages/send' }])
   await advance('10:20')
   const recorded = await h.api('POST', progressPath, { messageId: 'web-progress', summary: ready, links: ['https://example.test/cases'] })
@@ -230,7 +232,7 @@ it('can follow the missing upstream delivery when the downstream preparation is 
       reason: '试玩准备齐全，仍等上游的可运行版本。', evidenceRefs: [`review:${review.id}`] }] }
   })
   await advance('10:00')
-  expect(send()).toEqual([{ mentions: undefined, content: expect.stringContaining('试玩链接可以发给试用负责人了吗？'), url: expect.any(String) }])
+  expect(send()).toEqual([{ mentions: ['alice'], content: expect.stringContaining('试玩链接可以发给试用负责人了吗？'), url: expect.any(String) }])
   expect(events('tracking.check.resolved')[0]).toMatchObject({ taskId: upstream.id, data: { state: 'queued' } })
   assertions()
 })
@@ -263,7 +265,7 @@ it('checks the current blocker with the member named by the Worker and rejects t
     return suggest(task.id, owner('丙'), ref)
   })
   await advance('10:00')
-  expect(send()).toEqual([{ mentions: undefined, content: expect.stringContaining(question), url: expect.any(String) }])
+  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.any(String) }])
   expect(detail().tasks.find(item => item.id === task.id)).toMatchObject({ status: 'in-progress', ownerId: owner('甲') })
 })
 
@@ -287,13 +289,13 @@ it('rejects hallucinated references and drops a stale reminder that was waiting 
   await runtime.idle()
   expect(events('tracking.check.resolved')[0]?.data).toMatchObject({ state: 'skipped', reason: expect.stringContaining('已经变更') })
 
-  // A transport error leaves an auditable pending receipt. Retry must observe subsequent evidence.
+  // A definite rate limit leaves an auditable pending receipt. Retry must observe subsequent evidence.
   propose.mockResolvedValueOnce(suggest(task.id, owner('丙'), `task:${task.id}`))
-  http.mockRejectedValueOnce(new Error('fixture transport failure'))
+  http.mockResolvedValueOnce(Response.json({ code: 'QpsLimit' }, { status: 429 }))
   await h.api('POST', path, { messageId: 'retry' }); await runtime.idle()
   const outcome = events('tracking.check.resolved')[0]?.data as { receiptId: string }
   expect(runtime.store.receipts.get(outcome.receiptId)?.status).toBe('pending')
-  expect(runtime.store.receipts.failure(outcome.receiptId)).toContain('fixture transport failure')
+  expect(runtime.store.receipts.failure(outcome.receiptId)).toContain('HTTP 429')
   const attempts = http.mock.calls.length
   await h.api('POST', progressPath, { messageId: 'before-retry', summary: ready })
   await vi.advanceTimersByTimeAsync(5_010)
@@ -301,6 +303,17 @@ it('rejects hallucinated references and drops a stale reminder that was waiting 
   expect(runtime.store.receipts.get(outcome.receiptId)).toMatchObject({ status: 'dropped', dropped: { reason: 'obsolete' } })
   expect(http).toHaveBeenCalledTimes(attempts)
   assertions()
+})
+
+it('reports unavailable @ for an expired session without proactive delivery instead of posting a group message', async () => {
+  const { h, id, task, owner, propose, advance, send } = await pilot('09:55', true, 'card')
+  propose.mockResolvedValueOnce(suggest(task.id, owner('丙'), `task:${task.id}`))
+  await advance('10:00')
+  expect(send()).toEqual([])
+  const history = (await h.api('GET', `projects/${id}/history`)).body
+  expect(history).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'dropped',
+    mentionStatus: 'unavailable', mentionReason: 'transportUnavailable', dropped: expect.objectContaining({ reason: 'mentionUnavailable' }),
+    origin: expect.objectContaining({ taskId: task.id }) })]) })
 })
 
 it('recovers an offline schedule once from the same SQLite state and keeps its original cadence', async () => {
