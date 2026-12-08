@@ -130,7 +130,7 @@ it('starts work through normal project tools and reuses the same run on request 
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy,
     sources: { ...settings.policy.sources, request: { allowed: [{ id: 'local' }] } } } })
-  propose.mockResolvedValueOnce({ calls: [call('project.update', { status: 'active' }), call('execution.start', { taskId: task.id })], reply: '' })
+  propose.mockResolvedValueOnce({ calls: [call('execution.start', { taskId: task.id })], reply: '' })
   const run = await say('start', '项目开工，先让 Agent 做规则整理')
   expect(run.status).toBe('completed')
   expect(projects.detail(id)).toMatchObject({ status: 'active', tasks: [{ status: 'in-progress' }], tickets: [expect.objectContaining({ taskId: task.id })] })
@@ -552,7 +552,6 @@ it('reads quoted DingTalk files and native documents with the sender access, and
     const missingScope = await post('missing-scope', title, link('workflow'))
     expect(missingScope?.reply).toContain('钉钉应用尚未开通成员信息读权限')
     expect(http).toHaveBeenCalledTimes(authorizedReads + 1)
-    change({ kind: 'project', value: { name: '2048 事件验收', status: 'active' } })
     const writing = change({ kind: 'task', value: { title: '撰写数据分析痛点说明', ownerId: member.id } }).tasks.at(-1)!
     propose.mockImplementationOnce(async prompt => {
       expect(contextOf(prompt).reference.documents).toMatchObject([{ resolution: 'deployment', error: expect.stringContaining('成员信息读权限') }])
@@ -560,10 +559,11 @@ it('reads quoted DingTalk files and native documents with the sender access, and
       return { calls: [call('progress.record', { taskId: writing.id, summary: '负责人已整理数据分析痛点说明文档。',
         links: [link('workflow')], workStarted: true })], reply: '' }
     }).mockImplementationOnce(async prompt => {
-      expect(contextOf(prompt).previousSteps[0].results[0].data).toMatchObject({ workStarted: true, taskStatus: 'in-progress' })
+      expect(contextOf(prompt).previousSteps[0].results[0].data).toMatchObject({ workStarted: true, taskStatus: 'in-progress', projectStatus: 'active' })
       return done('已记录你整理好的文档，任务已更新为进行中。')
     })
     const tracked = await post('written-work-no-scope', `数据分析痛点问题已经整理好相关文档，${link('workflow')} 更新状态。`)
+    expect(projects.detail(id).status).toBe('active')
     expect(tracked?.reply).toContain('任务已更新为进行中')
     expect(tracked?.reply).toContain('钉钉应用尚未开通成员信息读权限')
     expect(projects.detail(id).tasks.at(-1)).toMatchObject({ status: 'in-progress', progress: [{ actorId: member.id,
@@ -910,9 +910,12 @@ it('reads native, captioned and quoted DingTalk images through the shared attach
   } finally { callback.mockRestore(); ack.mockRestore() }
 })
 
-it('keeps task start restricted to the owner and leaves progress available while dependencies are open', async () => {
+it('lets the owner register actual work while dependencies still restrict background dispatch', async () => {
   const { h, id, member, assignee, task, change, projects } = await pilot()
   h.runtime.sources.register(dingTalkKind(async () => {}))
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy,
+    sources: { ...settings.policy.sources, request: { allowed: [{ id: 'local' }] } } } })
   change({ kind: 'project', value: { name: '2048 事件验收', status: 'active' } })
   change({ kind: 'add-member', memberId: assignee.id })
   const downstream = change({ kind: 'task', value: { title: '整理交付材料', ownerId: member.id,
@@ -921,19 +924,22 @@ it('keeps task start restricted to the owner and leaves progress available while
   const context = { projectId: id, actorId: member.id, messageId: 'waiting-work', operationId: 'waiting-work',
     channel: { source: 'dingtalk', thread: 'test-group', address: { conversationId: 'test-group' } } }
   expect(() => tools.execute('task.start', { taskId: downstream.id }, { ...context, actorId: assignee.id })).toThrow('只有任务负责人')
-  expect(() => tools.execute('task.start', { taskId: downstream.id }, context)).toThrow('dependencies')
   expect(() => tools.execute('task.start', { taskId: task.id }, context)).toThrow('只有任务负责人')
   tools.execute('progress.record', { taskId: downstream.id, summary: '已列出交付清单' }, context)
   expect(projects.detail(id).tasks.at(-1)).toMatchObject({ status: 'todo', progress: [{ summary: '已列出交付清单' }] })
+  expect(tools.execute('task.start', { taskId: downstream.id }, context)).toMatchObject({ data: { status: 'in-progress' } })
+  expect(() => tools.execute('execution.start', { taskId: downstream.id }, context)).toThrow('dependencies')
 })
 
 it('routes a bound Feishu project conversation and retrieves a retained message by native reference', async () => {
   const { h, projects, propose } = await pilot()
-  const project = projects.create(ProjectInput.parse({ name: 'Feishu project', feishuChatId: CHAT }))
+  const project = projects.create(ProjectInput.parse({ name: 'Feishu project', feishuChatId: CHAT, status: 'planning' }))
   const member = projects.saveMember(MemberInput.parse({
     name: 'Alice', accounts: [{ provider: 'feishu', scope: 'cli_bot', accountId: MEMBER }],
   }))
-  projects.change(project.id, ProjectChange.parse({ revision: project.revision, change: { kind: 'add-member', memberId: member.id } }))
+  const team = projects.change(project.id, ProjectChange.parse({ revision: project.revision, change: { kind: 'add-member', memberId: member.id } }))
+  const task = projects.change(project.id, ProjectChange.parse({ revision: team.revision,
+    change: { kind: 'task', value: { title: '验证发布流程', ownerId: member.id } } })).tasks[0]!
   const source = h.runtime.context(feishuKind)
   const route = (id: string, message: string, overrides: Record<string, unknown> = {}) =>
     source.receive(feishu(id, message, overrides))
@@ -955,6 +961,14 @@ it('routes a bound Feishu project conversation and retrieves a retained message 
   expect(recent.reply).toBe('原文记录是下周三。')
   expect(recent.steps[0]?.results[0]?.data).toEqual([expect.objectContaining({ messageId: old.id, author: 'Alice', url: 'https://example.com/old-decision' })])
   expect(recent.steps[0]?.results[1]?.data).toMatchObject({ text: '发布窗口是下周三', reply: '已登记测试窗口。' })
+  propose.mockResolvedValueOnce({ calls: [call('progress.record', { taskId: task.id, summary: '计划下周运行测试。' })], reply: '' })
+  await route('planned-work', '下周开始验证发布流程。')
+  await h.runtime.idle()
+  expect(projects.detail(project.id)).toMatchObject({ status: 'planning', tasks: [{ status: 'todo' }] })
+  propose.mockResolvedValueOnce({ calls: [call('progress.record', { taskId: task.id, summary: '已完成第一轮回归测试。', workStarted: true })], reply: '' })
+  await route('started-work', '发布流程第一轮回归测试已经跑完。')
+  await h.runtime.idle()
+  expect(projects.detail(project.id)).toMatchObject({ status: 'active', tasks: [{ status: 'in-progress', progress: [expect.anything(), { workStarted: true }] }] })
   expect(h.candidates()).toEqual([])
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: {

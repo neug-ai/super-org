@@ -201,7 +201,7 @@ type ProjectEditor = { revision: number } & ({ type: 'member' | 'new-member' | '
   | { type: 'edit-member' | 'remove-member'; member: Member }
   | { type: 'review'; task: ProjectTask; outcome: 'accepted' | 'rejected' | 'feedback' } | { type: 'delivery'; task: ProjectTask }
   | { type: 'progress'; task: ProjectTask; entry?: TaskProgress } | { type: 'tracking'; task: ProjectTask }
-  | { type: 'link' | 'run'; task: ProjectTask } | { type: 'follow-up' | 'stop'; task: ProjectTask; ticket: ProjectTicket }
+  | { type: 'link' | 'run' | 'cancel-task'; task: ProjectTask } | { type: 'follow-up' | 'stop'; task: ProjectTask; ticket: ProjectTicket }
   | { type: 'milestone'; milestone?: ProjectMilestone } | { type: 'decision'; decision?: ProjectDecision })
 
 function TaskFields({ t, task, project }: Basic & { task?: ProjectTask; project: ProjectDetail }) {
@@ -357,7 +357,7 @@ function TaskDetail({ t, project, task, execution, reviewAvailable, reviewMember
   const own = current?.taskId === task.id
   const blocked = task.blockedBy.some(id => project.tasks.find(dep => dep.id === id)?.status !== 'done')
   const waiting = project.decisions.filter(decision => decision.taskId === task.id && !decision.answeredAt)
-  const canDispatch = project.status === 'active' && (task.status === 'todo' || task.status === 'in-progress')
+  const canDispatch = ['planning', 'active'].includes(project.status) && (task.status === 'todo' || task.status === 'in-progress')
     && !blocked && !waiting.length && !attempts.some(ticket => !ticket.ended)
   const milestone = project.milestones.find(item => item.id === task.milestoneId)
   const owner = task.ownerId ? project.members.find(member => member.id === task.ownerId)?.name ?? t('project.formerMember') : t('project.unassigned')
@@ -377,7 +377,7 @@ function TaskDetail({ t, project, task, execution, reviewAvailable, reviewMember
       {showTitle && <h3>{task.title}</h3>}
       <Tag>{t(`project.priority.${task.priority ?? 'eliminate'}`)}</Tag>
       {!reviewMemberId && <div className="dt-work-actions">
-        {project.status === 'active' && task.status === 'todo' && !blocked &&
+        {['planning', 'active'].includes(project.status) && task.status === 'todo' &&
           <Button variant="primary" size="sm" disabled={pending} onClick={() => move('in-progress')}>{t('project.startTask')}</Button>}
         <Button size="sm" variant="outline" onClick={() => editor({ ...base, type: 'task' })}>{t('project.editTask')}</Button>
       </div>}
@@ -389,6 +389,9 @@ function TaskDetail({ t, project, task, execution, reviewAvailable, reviewMember
       {task.dueDate && <div><dt>{t('project.due')}</dt><dd><time dateTime={task.dueDate}>{task.dueDate}</time></dd></div>}
     </dl>
     {task.description && <p className="dt-project-description">{task.description}</p>}
+    {task.status === 'cancelled' && task.cancellation && <p className="dt-project-description">
+      <strong>{t('project.cancelReason')}</strong><br />{task.cancellation.reason}
+    </p>}
     <ol className="dt-work-flow">
       <li><Icon name="external" /><div>
         <h4>{t('project.source')}</h4>
@@ -510,7 +513,9 @@ function TaskDetail({ t, project, task, execution, reviewAvailable, reviewMember
             reviewAvailable !== true && needsDeliveryAction(task, state) ||
             state === 'done' && (review?.status !== 'pending' || !!review.taskId) ||
             state === 'in-review' && (task.executionMode === 'agent' || !!task.reviewOf) ||
-            state === 'cancelled' && !!task.reviewOf)}>{t(`project.state.${state}`)}</option>)}
+            task.status === 'in-review' && state === 'todo' ||
+            state === 'cancelled' && (!execution?.taskCancellationAvailable || !!task.reviewOf ||
+              project.status === 'archived' || task.status === 'done'))}>{t(`project.state.${state}`)}</option>)}
       </select>
     </label>
   </article>
@@ -621,6 +626,10 @@ function ProjectWorkspace({ t, call, id, directory, openTicket, changed, directo
   const moveTask = (task: ProjectTask, status: ProjectTask['status']) => {
     if (status === task.status) return
     if (reviewMemberId && (project.status === 'archived' || !canMoveForReview(task, status, reviewMemberId))) return
+    if (status === 'cancelled') {
+      if (execution?.taskCancellationAvailable) setEditor({ type: 'cancel-task', task, revision: project.revision })
+      return
+    }
     if (needsDeliveryAction(task, status) && reviewAvailable !== true) {
       setFailure(t(reviewAvailable === false ? 'project.reviewEntryUnavailable' : 'loading'))
       return
@@ -658,6 +667,11 @@ function ProjectWorkspace({ t, call, id, directory, openTicket, changed, directo
     project.tasks.filter(task => task.status === 'done').length]
   let dialog: ReactNode
   switch (editor?.type) {
+    case 'cancel-task': dialog = <Editor t={t} title={t('project.cancelTask')} close={close} submitLabel={t('project.confirmCancelTask')}
+      save={data => save({ kind: 'task-cancel', id: editor.task.id, reason: field(data, 'reason') }, editor.revision)}>
+      <p>{editor.task.title}</p>
+      <Field label={t('project.cancelReason')}><textarea className="dt-textarea" name="reason" required maxLength={2000} rows={4} /></Field>
+    </Editor>; break
     case 'new-member': dialog = <Editor t={t} title={t('project.newMember')} close={close}
       save={async data => { await save({ kind: 'new-member', value: memberValue(data) }, editor.revision); await directoryChanged() }}>
       <MemberFields t={t} />
@@ -712,7 +726,7 @@ function ProjectWorkspace({ t, call, id, directory, openTicket, changed, directo
       <p>{editor.task.title}</p>
       <Field label={t('project.tracking.summary')}><textarea className="dt-textarea" name="summary" required maxLength={4000} rows={4}
         defaultValue={editor.entry?.summary} /></Field>
-      {editor.task.status === 'todo' && !editor.task.reviewOf && editor.task.executionMode !== 'agent' &&
+      {editor.task.status === 'todo' && !editor.task.reviewOf &&
         <label><input type="checkbox" name="workStarted" defaultChecked={editor.entry?.workStarted} /> {t('project.tracking.workStarted')}</label>}
       <Field label={t('project.tracking.blocker')}><textarea className="dt-textarea" name="blocker" maxLength={2000} rows={2}
         defaultValue={editor.entry?.blocker} /></Field>

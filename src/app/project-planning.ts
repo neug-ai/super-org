@@ -67,7 +67,7 @@ function promptFor(project: ProjectDetail, meeting: ProjectDecision, request: Pr
     ...directory ? ['这是首次会议。仅当纪要或确认的反馈明确分工时，可以从 directory 中匹配负责人。姓名不唯一或无法匹配时追问，不要猜测。'] : [],
     '修改现有任务时 ref 使用原始 ID。新增任务用 new:短标识。先列出前置任务，再引用它的 ref。',
     'objective、title、description、acceptance 不变时填空字符串，assignee 不变时填 keep，dependsOn 不变时填 JSON null。',
-    '已开始、已验收、已取消或有正在执行的工单时，如需改变其范围或负责人，先提出一个具体问题。cancel 只用于明确取消的待办。',
+    '已开始、已验收、已取消或有正在执行的工单时，如需改变其范围或负责人，先提出一个具体问题。取消由本机管理员在项目面板确认。cancel=true 只登记明确提出的取消请求，不能直接更改任务状态。',
     request.fromMinutes
       ? '从纪要提取已确认、可执行的行动项，直接列出变更。新任务要有明确执行者和可检查的交付内容。交付和验收条件只能来自纪要和已确认的反馈。保留明确约定的依赖，用验收条件表达约定的检查。'
         + '省略执行者、交付内容、验收方式或已指定成员身份仍有实质歧义的行动，以及依赖该行动的新任务。用 question 只提出一个具体的中文问题，指明是哪项行动缺什么。其它已确认且可独立入看板的行动照常返回。'
@@ -194,11 +194,13 @@ export class ProjectPlanning {
           const current = this.projects.detail(project.id)
           if (current.revision !== project.revision) return
           if (plan.question && !request.fromMinutes) return finish(project.revision, { state: 'question', text: plan.question }, plan)
-          const changes = this.apply(current, meeting, plan, request.fromMinutes)
+          const changes = this.apply(current, meeting, { ...plan, tasks: plan.tasks.filter(task => !task.cancel) }, request.fromMinutes)
           const summary = changes.length ? [`「${project.name}」已更新看板。`, ...changes.slice(0, 10).map(line => line.slice(0, 250)),
             ...(changes.length > 10 ? [`另有 ${changes.length - 10} 项变更，可在看板查看。`] : [])] : []
-          if (plan.question) return finish(project.revision, { state: 'question', question: plan.question,
-            text: [...summary, plan.question].join('\n') }, plan)
+          const cancellation = plan.tasks.some(task => task.cancel) ? '请由本机管理员在项目面板核对取消请求并填写原因。' : ''
+          const question = [plan.question, cancellation].filter(Boolean).join('\n')
+          if (question) return finish(project.revision, { state: 'question', question,
+            text: [...summary, question].join('\n') }, plan)
           return finish(project.revision, {
             state: changes.length ? 'applied' : 'unchanged',
             text: changes.length ? summary.join('\n')
@@ -253,7 +255,7 @@ export class ProjectPlanning {
       seen.add(draft.ref)
       const current = project.tasks.find(task => task.id === draft.ref)
       const title = draft.title || current?.title
-      if (!title || (!current && (!/^new:[\w-]+$/.test(draft.ref) || draft.cancel)))
+      if (!title || (!current && !/^new:[\w-]+$/.test(draft.ref)))
         throw new ProjectError(400, 'Unknown plan task')
       if (fromMinutes && !current) {
         if (draft.assignee !== 'agent' && (draft.assignee !== 'member' || !draft.memberId))
@@ -276,18 +278,16 @@ export class ProjectPlanning {
         change({ kind: 'add-member', memberId: ownerId })
       const executionMode = draft.assignee === 'keep' ? current?.executionMode : undefined
       const blockedBy = draft.dependsOn ? [...new Set(draft.dependsOn.map(ref => created.get(ref) ?? ref))] : current?.blockedBy ?? []
-      if (draft.cancel && detail.tasks.some(task => task.status !== 'cancelled' && task.blockedBy.includes(draft.ref)))
-        throw new PlanConflict(`其他任务依赖「${title}」，请先确认如何调整依赖。`)
-      if (current && !draft.cancel && title === current.title && ownerId === current.ownerId && executionMode === current.executionMode
+      if (current && title === current.title && ownerId === current.ownerId && executionMode === current.executionMode
         && (!draft.description || draft.description === current.description) && (!draft.acceptance || draft.acceptance === current.acceptance)
         && blockedBy.length === current.blockedBy.length && blockedBy.every(id => current.blockedBy.includes(id))) continue
       change({ kind: 'task', id, value: { ...fields, title, description: draft.description || current?.description,
         acceptance: draft.acceptance || current?.acceptance, ownerId, executionMode, blockedBy,
-        status: draft.cancel ? 'cancelled' : 'todo' } })
+        status: 'todo' } })
       if (!id) created.set(draft.ref, detail.tasks.at(-1)!.id)
       const owner = detail.members.find(member => member.id === ownerId)
       const assignee = owner ? ` · ${owner.name}` : ''
-      updates.push(`• ${taskReference(id ?? created.get(draft.ref)!)} ${draft.cancel ? '取消' : id ? '更新' : '新增'} ${title}${assignee}`)
+      updates.push(`• ${taskReference(id ?? created.get(draft.ref)!)} ${id ? '更新' : '新增'} ${title}${assignee}`)
     }
     if (updates.length) change({ kind: 'decision', id: meeting.id, value: {
       question: meeting.question, context: meeting.context, taskId: meeting.taskId,

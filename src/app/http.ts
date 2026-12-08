@@ -192,7 +192,8 @@ const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().no
 interface ProjectReviewAccess { service: NonNullable<HttpHost['projectReviews']>; memberId: string }
 type ProjectRoute = Extract<keyof Routes, `${string} projects${string}` | `${string} members${string}`>
 function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 'projectIssue' | 'updateProjectPlan' | 'robotAgentSettings' |
-  'selectRobotPlanner' | 'runProjectTask' | 'followProjectTask' | 'stopProjectTask' | 'projectEvents' | 'projectAgent' | 'projectTools' | 'projectReviews' | 'communication' | 'projectProgress' | 'projectTracking' | 'projectHistory' | 'projectRepository'>, reviewAccess?: ProjectReviewAccess): Pick<Routes, ProjectRoute> {
+  'selectRobotPlanner' | 'runProjectTask' | 'followProjectTask' | 'stopProjectTask' | 'projectEvents' | 'projectAgent' | 'projectTools' | 'projectReviews' | 'communication' | 'projectProgress' | 'projectTracking' | 'projectHistory' | 'projectRepository'>, reviewAccess?: ProjectReviewAccess,
+  localAdmin = !!host): Pick<Routes, ProjectRoute> {
   const projects = new Projects(store)
   const runtime = () => {
     if (!host) throw new ProjectError(409, 'Start the full Super-Org service to run project tasks')
@@ -309,7 +310,7 @@ function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 
     'GET projects/issue': ({ query }) => runtime().projectIssue(z.string().trim().min(1).max(512).parse(query.url),
       z.string().min(1).max(128).optional().parse(query.projectId)),
     'GET projects/execution': () => ({ ...(host?.projectExecution() ?? { state: 'planning' }),
-      deliveryReviewAvailable: !!host?.projectReviews }),
+      deliveryReviewAvailable: !!host?.projectReviews, taskCancellationAvailable: localAdmin }),
     'GET projects/agents': () => host?.robotAgentSettings() ?? null,
     'PUT projects/agents': async ({ body }) => runtime().selectRobotPlanner(z.strictObject({ planner: z.string().min(1).max(80) }).parse(await body()).planner),
     'GET projects/recent-tickets': () => projects.recentTickets(),
@@ -317,12 +318,17 @@ function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 
     'POST projects/:id/changes': async ({ params, body }) => {
       const request = ProjectChange.parse(await body(256 * 1024))
       const change = request.change
+      if (change.kind === 'task-cancel' && !localAdmin) throw new ProjectError(403, '请由本机管理员在项目面板确认取消。')
       if (change.kind === 'task-status' && change.status === 'in-progress' &&
         projects.detail(params.id).tasks.find(task => task.id === change.id)?.status === 'todo')
         return projects.beginTask(params.id, change.id, request.revision)
       if (change.kind === 'task-status' || change.kind === 'task') {
         const current = projects.detail(params.id).tasks.find(task => task.id === change.id)
         const status = change.kind === 'task-status' ? change.status : change.value.status
+        if (status === 'cancelled' && status !== current?.status)
+          throw new ProjectError(409, '请通过取消任务入口填写原因并确认。')
+        if (current?.status === 'in-review' && status !== current.status)
+          throw new ProjectError(409, '请从当前交付的验收入口处理这次验证。')
         if ((!current || status !== current.status) && ['done', 'in-review'].includes(status))
           throw new ProjectError(409, '请通过交付提交或当前版本的验收入口更新状态。')
       }
@@ -557,7 +563,7 @@ export function projectHttpServer(store: Store, port: number, address: string,
   if (publicAccess && !tls && address !== '127.0.0.1') throw new Error('An HTTPS proxy upstream must listen on loopback')
   const gate = publicAccess && { origin: publicAccess.origin, directTls: !!tls,
     credentialHash: hashCredentials(`${publicAccess.username}:${publicAccess.password}`) }
-  const routes = reviewAccess ? remoteReviewRoutes(store, reviewAccess) : projectRoutes(store)
+  const routes = reviewAccess ? remoteReviewRoutes(store, reviewAccess) : projectRoutes(store, undefined, undefined, address === '127.0.0.1' && !publicAccess)
   const handle = managementHandler(routes, Promise.resolve(), { port }, address, gate, previewNetwork)
   const listener = (req: IncomingMessage, res: ServerResponse) => {
     void handle(req, res).catch(() => {

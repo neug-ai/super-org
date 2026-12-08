@@ -488,6 +488,7 @@ export class Runtime extends Service implements SourceHost {
     if (this.closing()) return
     this.executor.resume()
     this.projectHistory.recover()
+    new Projects(this.store).recoverReportedStarts()
     this.deliveryReady.recover()
     this.taskBlocked.recover()
     this.projectReviews.recover()

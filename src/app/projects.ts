@@ -89,6 +89,7 @@ export const ProjectChange = z.strictObject({
     z.strictObject({ kind: z.literal('remove-member'), memberId: id }),
     z.strictObject({ kind: z.literal('task'), id: id.optional(), value: TaskInput }),
     z.strictObject({ kind: z.literal('task-status'), id, status: TaskInput.shape.status.removeDefault() }),
+    z.strictObject({ kind: z.literal('task-cancel'), id, reason: z.string().trim().min(1).max(2000) }),
     z.strictObject({ kind: z.literal('task-priority'), id, priority: Priority }),
     z.strictObject({ kind: z.literal('task-ticket'), id, ticketId: id.nullable() }),
     z.strictObject({ kind: z.literal('milestone'), id: id.optional(), value: MilestoneInput }),
@@ -114,6 +115,7 @@ export type ProjectTask = Omit<z.output<typeof TaskInput>, 'executionMode'> & {
   id: string; createdAt: string; updatedAt: string; completedAt: string | null; executionMode?: 'manual' | 'agent' | null
   executionStartedAt?: string
   pendingWorkStart?: string
+  cancellation?: { reason: string; at: string }
   deliveryVersion?: number
   reviews?: ProjectReview[]
   reviewOf?: { taskId: string; reviewId: string; version: number }
@@ -144,6 +146,7 @@ export type ProjectTicket = TicketStage & { id: string; title: string; updatedAt
   question: string | null; answerSubmitted?: boolean; pullUrls: string[]; runner?: string }
 export type ProjectExecution = {
   state: 'planning' | 'setup' | 'paused' | 'source-off' | 'ready'; repository?: string
+  taskCancellationAvailable?: boolean
   agent?: { main: 'idle' | 'running' | 'unavailable'; health?: Health; load: ExecutorLoad & { maxWorkers: number } }
   connections?: { dingtalk?: Health; github?: Health }
   github?: { authenticated: boolean; watchingRepository: boolean; repositories?: GithubWatchStatus[] }
@@ -161,6 +164,9 @@ const MEETING_QUESTION = '确认会议纪要和任务分工'
 const isMeeting = (decision: ProjectDecision) => decision.meetingReplies !== undefined
   || decision.question === MEETING_QUESTION && decision.context.startsWith('项目会议纪要')
 const active = (task: Pick<ProjectTask, 'status'>) => task.status !== 'done' && task.status !== 'cancelled'
+const canBeginWork = (project: Pick<Project, 'status'>) => project.status === 'planning' || project.status === 'active'
+const needsStartEvidence = (project: Project, task: ProjectTask) => !task.reviewOf &&
+  (task.status === 'todo' || (task.status === 'in-progress' && project.status === 'planning'))
 const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name)
 const accountKey = ({ provider, scope, accountId }: Member['accounts'][number]) => JSON.stringify([provider, scope, accountId])
 
@@ -370,17 +376,36 @@ export class Projects {
     return project
   }
 
-  private save(project: Project): ProjectDetail {
-    const at = isoNow()
-    const finished = new Set(project.tasks.filter(task => task.status === 'done').map(task => task.id))
+  private applyReportedStarts(project: Project, at: string): boolean {
+    let changed = false
     for (const task of project.tasks) {
       if (!task.pendingWorkStart) continue
-      if (task.status !== 'todo' || project.status === 'archived') { delete task.pendingWorkStart; continue }
-      if (project.status !== 'active' || task.blockedBy.some(id => !finished.has(id))) continue
-      const report = task.progress?.find(entry => entry.id === task.pendingWorkStart)
+      if (project.status === 'paused' && task.status === 'todo') continue
+      const report = effectiveProgress(task.progress).find(entry => entry.id === task.pendingWorkStart)
       delete task.pendingWorkStart
-      if (report?.workStarted) this.markStarted(task, report.at, at)
+      changed = true
+      if (canBeginWork(project) && needsStartEvidence(project, task) && report?.workStarted &&
+          this.canReportStart(task, report, report.reportedFor)) {
+        project.status = 'active'
+        if (task.status === 'todo') this.markStarted(task, report.at, at)
+      }
     }
+    return changed
+  }
+
+  /** Apply authorized start evidence deferred by an older version, without replaying corrected or historical reports. */
+  recoverReportedStarts(): void {
+    this.store.atomic(() => {
+      const at = isoNow()
+      for (const project of this.records(KV.projects.project)) {
+        if (this.applyReportedStarts(project, at)) this.save(project)
+      }
+    })
+  }
+
+  private save(project: Project): ProjectDetail {
+    const at = isoNow()
+    this.applyReportedStarts(project, at)
     project.revision++
     project.updatedAt = at
     this.store.set(KV.projects.project(project.id), project)
@@ -412,8 +437,8 @@ export class Projects {
         throw new ProjectError(400, '请为代录进展选择当前项目成员。')
       const subject = reportedFor === undefined ? prior?.reportedFor : reportedFor
       const { workStarted, ...facts } = value
-      const confirmsStart = workStarted === true && task.status === 'todo' && !task.reviewOf && task.executionMode !== 'agent' &&
-        (origin.actorId === null ? !subject || task.ownerId === subject : task.ownerId === origin.actorId)
+      const confirmsStart = workStarted === true && needsStartEvidence(project, task) &&
+        (canBeginWork(project) || project.status === 'paused') && this.canReportStart(task, origin, subject)
       const record: TaskProgress = { ...facts, ...origin, id, author: member ? member.name : '本地操作者', at: isoNow(),
         ...(confirmsStart && { workStarted: true }),
         ...(subject && { reportedFor: subject }) }
@@ -423,6 +448,10 @@ export class Projects {
       this.save(project)
       return record
     })
+  }
+
+  private canReportStart(task: ProjectTask, origin: ProgressOrigin, subject?: string | null): boolean {
+    return origin.actorId === null ? origin.source === 'request' && (!subject || task.ownerId === subject) : task.ownerId === origin.actorId
   }
 
   /** Associate an Issue without changing task progress or replacing a person’s existing link. */
@@ -475,14 +504,23 @@ export class Projects {
   }
 
   beginTask(projectId: string, taskId: string, revision: number, actorId: string | null = null): ProjectDetail {
-    const project = this.atRevision(projectId, revision)
-    const task = requireRecord(project.tasks, taskId, 'Task')
-    if (actorId !== null && (!project.memberIds.includes(actorId) || task.executionMode === 'agent' || task.ownerId !== actorId))
-      throw new ProjectError(403, '只有任务负责人可以在群里登记开工。')
-    if (task.status === 'in-progress') return this.detail(projectId)
-    if (project.status !== 'active' || task.status !== 'todo')
-      throw new ProjectError(409, '只有已开工项目中的待办任务可以登记开工。')
-    return this.change(projectId, { revision, change: { kind: 'task-status', id: taskId, status: 'in-progress' } })
+    return this.store.atomic(() => {
+      const project = this.atRevision(projectId, revision)
+      const task = requireRecord(project.tasks, taskId, 'Task')
+      if (actorId !== null && (!project.memberIds.includes(actorId) || task.ownerId !== actorId || task.executionMode === 'agent'))
+        throw new ProjectError(403, '只有任务负责人可以在群里登记开工。')
+      if (task.status === 'in-progress') {
+        if (project.status !== 'planning') return this.detail(projectId)
+        project.status = 'active'
+        return this.save(project)
+      }
+      if (!canBeginWork(project) || task.status !== 'todo')
+        throw new ProjectError(409, '只有待开工或推进中的项目可登记待办任务开工。')
+      project.status = 'active'
+      const at = isoNow()
+      this.markStarted(task, at, at)
+      return this.save(project)
+    })
   }
 
   private markStarted(task: ProjectTask, startedAt: string, updatedAt: string): void {
@@ -526,8 +564,8 @@ export class Projects {
     return this.store.atomic(() => {
       const project = this.atRevision(projectId, revision)
       const task = requireRecord(project.tasks, taskId, 'Task')
-      if (project.status !== 'active' || !active(task) || task.status === 'in-review')
-        throw new ProjectError(409, 'Only active work outside review can be started')
+      if (!canBeginWork(project) || !active(task) || task.status === 'in-review')
+        throw new ProjectError(409, 'Only work in a planning or active project outside review can be started')
       const dependencies = task.blockedBy.flatMap(id => project.tasks.find(dependency => dependency.id === id) ?? [])
       if (dependencies.length !== task.blockedBy.length || dependencies.some(dependency => dependency.status !== 'done'))
         throw new ProjectError(409, 'Finish the task dependencies before starting execution')
@@ -536,6 +574,7 @@ export class Projects {
       if ((task.ticketId && this.store.tickets.get(task.ticketId)?.ended === undefined) || this.detail(projectId).tickets.some(item => item.taskId === taskId && !item.ended))
         throw new ProjectError(409, 'This task already has an open ticket')
       const ticketId = start(task, project.repository ?? null, dependencies)
+      project.status = 'active'
       this.advanceDelivery(project, task)
       task.ticketId = ticketId
       if (task.executionMode !== undefined) task.status = 'in-progress'
@@ -572,6 +611,7 @@ export class Projects {
       const review: ProjectReview = { id: randomUUID(), version: task.deliveryVersion!, requestedAt: at, status: 'pending',
         requirements: { title: task.title, description: task.description, acceptance: task.acceptance, ownerId: task.ownerId }, evidence }
       ;(task.reviews ??= []).push(review)
+      if (project.status === 'planning' && task.status !== 'in-review') project.status = 'active'
       task.status = 'in-review'; task.updatedAt = at; task.completedAt = null
       return this.save(project)
     })
@@ -674,6 +714,18 @@ export class Projects {
           else project.decisions.push({ ...change.value, id: randomUUID(), answeredAt })
           break
         }
+        case 'task-cancel': {
+          const task = requireRecord(project.tasks, change.id, 'Task')
+          if (project.status === 'archived' || task.reviewOf || !active(task))
+            throw new ProjectError(409, '该任务当前不能取消。')
+          if (this.detail(projectId).tickets.some(ticket => !ticket.ended && (ticket.id === task.ticketId || ticket.taskId === task.id)))
+            throw new ProjectError(409, '请先停止此任务的后台执行，再确认取消。')
+          if (currentReview(task)?.status === 'pending') this.advanceDelivery(project, task)
+          task.status = 'cancelled'
+          task.cancellation = { reason: change.reason, at }
+          task.updatedAt = at
+          break
+        }
         case 'task':
         case 'task-priority':
         case 'task-ticket':
@@ -721,7 +773,7 @@ export class Projects {
           }
           validateDependencies(project.tasks, task)
           const advances = !current || current.status !== task.status || JSON.stringify(current.blockedBy) !== JSON.stringify(task.blockedBy)
-          if (advances && task.status !== 'todo' && task.status !== 'cancelled' &&
+          if (advances && (task.status === 'done' || task.status === 'in-review') &&
             task.blockedBy.some(id => project.tasks.find(item => item.id === id)?.status !== 'done'))
             throw new ProjectError(409, 'Finish the task dependencies before advancing this task')
           if (current?.status === 'done' && task.status !== 'done' &&
