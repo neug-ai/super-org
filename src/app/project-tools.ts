@@ -173,18 +173,19 @@ export class ProjectTools {
     this.register(operation('runtime.inspect', '读取真实运行能力、消息通道、格式支持、最近成功发送的实际格式和原生审批限制；不能修改权限或假装已查阅外部文档。', z.strictObject({}), context => ({
       summary: '已读取运行能力', data: host.capabilities(context.channel),
     })))
-    this.register(operation('progress.record', '记录当前成员报告或项目 Agent 实际完成的进展，保留证据与阻塞。当前正文能确认任务已经实际开始或已有成果时传 workStarted=true，保存后可推进至进行中。仅有计划、未开始、等待依赖期间的准备、空链接或未读资料时不传 workStarted。',
+    this.register(operation('progress.record', '记录当前成员报告或项目 Agent 实际完成的进展。负责人确认已经开始任务主体工作或已有实际产出时传 workStarted=true，可同时启动待开工的项目和该任务。计划、单纯准备、空链接或未读资料不算开工。',
       ProgressInput.extend({ taskId: id }), (context, { taskId, ...input }) => {
         const progress = this.projects.recordProgress(context.projectId, taskId, input, {
           actorId: context.actorId, messageId: context.messageId, source: context.event && context.actorId ? 'agent' : context.channel.source,
           ...(context.text && !context.event ? { original: context.text } : {}),
         })
-        const current = task(context, taskId)
+        const project = this.projects.detail(context.projectId)
+        const current = project.tasks.find(item => item.id === taskId)!
         const summary = !progress.workStarted ? '已记录任务进展。'
           : current.status === 'in-progress' ? '已记录实际进展，任务当前为进行中。'
-            : current.status === 'todo' && current.pendingWorkStart ? '已记录实际进展及开工事实，项目或依赖满足后会自动推进。'
+            : current.status === 'todo' && current.pendingWorkStart ? '已记录实际进展。项目仍暂停，恢复后会自动同步任务状态。'
               : '已记录任务进展。'
-        return { summary, data: { ...progress, taskStatus: current.status } }
+        return { summary, data: { ...progress, taskStatus: current.status, projectStatus: project.status } }
       }))
     this.register(operation('tracking.request', '成员明确要求检查并跟进任务进展时，发起指定任务的进展检查。只查状态直接回答；任务指代不清楚时追问。立即通知指定成员用 conversation.mention。只登记检查，不能承诺提醒已送达。',
       z.strictObject({ taskId: id, focus: z.string().trim().max(2000).default('') }), (context, { taskId, focus }) => {
@@ -241,7 +242,7 @@ export class ProjectTools {
         const result = change(context, { kind: 'task', id: args.taskId, value: { ...TaskInput.strip().parse(current), ...fields } })
         return { summary: `已更新「${current.title}」`, data: result.tasks.find(item => item.id === args.taskId) }
       }))
-    this.register(operation('project.update', '更新项目说明、目标或推进状态。开工与任务派工是独立操作，可在同一批工具调用中完成。',
+    this.register(operation('project.update', '更新项目说明、目标或推进状态。成员明确要求项目开工或恢复时可设 active，单独开工不会代替任务进度。',
       z.strictObject({ name: z.string().trim().min(1).max(200).optional(), description: z.string().max(20000).optional(),
         objective: z.string().max(20000).optional(), status: z.enum(['planning', 'active', 'paused']).optional(), autoAdvance: z.boolean().optional() })
         .refine(value => Object.keys(value).length > 0, 'Supply at least one project field'), (context, args) => {
@@ -251,7 +252,7 @@ export class ProjectTools {
           objective: current.objective, status: current.status, ...fields } })
         return { summary: `已更新项目「${result.name}」`, data: { status: result.status, objective: result.objective, autoAdvance: result.autoAdvance } }
       }))
-    this.register(operation('task.start', '登记任务已经开始，可与实际进展一起提交。负责人、项目开工和依赖条件由服务端核对。',
+    this.register(operation('task.start', '负责人明确要求登记任务开工时使用。待开工的项目会一并启动；如果正在报告实际进展，直接用 progress.record。',
       z.strictObject({ taskId: id }), (context, { taskId }) => {
         const project = this.projects.detail(context.projectId)
         if (context.event) {
@@ -260,8 +261,9 @@ export class ProjectTools {
           if (target.reviewOf || target.executionMode !== 'agent' && !agentOwned)
             throw new ProjectError(403, '自动开工只适用于指派给项目 Agent 的普通任务。')
         }
-        const started = this.projects.beginTask(project.id, taskId, project.revision, context.actorId).tasks.find(item => item.id === taskId)!
-        return { summary: `「${started.title}」已在进行中`, data: { taskId, status: started.status } }
+        const result = this.projects.beginTask(project.id, taskId, project.revision, context.actorId)
+        const started = result.tasks.find(item => item.id === taskId)!
+        return { summary: `「${started.title}」已在进行中`, data: { taskId, status: started.status, projectStatus: result.status } }
       }))
     this.register(operation('execution.start', '按需调用后台 Worker，适用于仓库工作区、执行命令或可恢复运行。保留原负责人；能在当前处理完成的工作可直接提交进展或结果。',
       z.strictObject({ taskId: id }), (context, args) => {
@@ -274,7 +276,7 @@ export class ProjectTools {
           throw new ProjectError(403, '请由任务负责人委托后台执行。')
         const result = host.start(context.projectId, args.taskId, project.revision, context.executionMaterials)
         const started = result.tasks.find(item => item.id === args.taskId)!
-        return { summary: `已为「${started.title}」登记 Agent 执行`, data: { taskId: started.id, ticketId: started.ticketId, status: started.status } }
+        return { summary: `已为「${started.title}」登记 Agent 执行`, data: { taskId: started.id, ticketId: started.ticketId, status: started.status, projectStatus: result.status } }
       }))
     this.register(operation('task.stop', '停止任务当前工单。保留已经产生的结果和历史。', z.strictObject({ taskId: id }), (context, args) => {
       const current = task(context, args.taskId)

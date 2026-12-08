@@ -180,7 +180,7 @@ it('deletes a directory member from all projects after their active work is reas
   expect(projects.detail(second.id)).toMatchObject({ members: [], tasks: [{ ownerId: member.id, status: 'done' }] })
 })
 
-it('plans work in the existing database and reads linked GitHub tickets without advancing project tasks', async () => {
+it('plans work in the existing database and reads GitHub tickets without advancing tasks from ticket activity', async () => {
   const h = host = await startRuntime()
   const created = await h.api('POST', 'projects', { name: 'Research', objective: 'Choose an approach' })
   expect(created.status).toBe(200)
@@ -210,7 +210,7 @@ it('plans work in the existing database and reads linked GitHub tickets without 
   await apply({ kind: 'task-priority', id: upstream.id, priority: 'do' })
   await apply({ kind: 'task', value: { title: 'Make decision', blockedBy: [upstream.id] } })
   const downstream = project.tasks[1]!
-  expect(await change({ kind: 'task-status', id: downstream.id, status: 'in-progress' })).toMatchObject({ status: 409 })
+  await apply({ kind: 'task-status', id: downstream.id, status: 'in-progress' })
   expect(await change({ kind: 'remove-member', memberId: alice.id })).toMatchObject({ status: 409 })
   expect(await change({ kind: 'task', id: upstream.id, value: { title: upstream.title, blockedBy: [downstream.id] } })).toMatchObject({ status: 400 })
   await apply({ kind: 'decision', value: { question: 'Which approach?', taskId: downstream.id } })
@@ -291,6 +291,11 @@ it('plans from two meetings, discards stale proposals and retains task IDs', asy
     ])
     expect(store.get(KV.projects.plan('second'))).toMatchObject({ meetingId: second.id, provider: 'Test planner' })
     expect(projects.detail(id).tickets).toEqual([])
+    propose.mockResolvedValueOnce({ objective: '', question: '', tasks: [{ ...modify, cancel: true },
+      { ...draft, ref: 'new:report', title: '补充测试报告', assignee: 'unassigned' }] })
+    expect(await planner.process('cancel-and-add', { ...request, meetingId: second.id, instruction: '取消验收，补充测试报告' }))
+      .toMatchObject({ state: 'question', text: expect.stringContaining('请由本机管理员') })
+    expect(projects.detail(id).tasks).toMatchObject([{ status: 'todo' }, { status: 'todo' }, { title: '补充测试报告', status: 'todo' }])
   } finally { store.close() }
 })
 
@@ -326,10 +331,10 @@ it('imports a Mission Control snapshot atomically and skips previously imported 
   } finally { db.close() }
 })
 
-it('releases recorded work starts when the prerequisite passes review and keeps plans and other members’ reports separate', async () => {
+it('starts a planning project from actual web progress while preserving dependency and review gates', async () => {
   const h = host = await startRuntime()
   const projects = new Projects(h.runtime.store)
-  const { id } = projects.create(ProjectInput.parse({ name: 'Research' }))
+  const { id } = projects.create(ProjectInput.parse({ name: 'Research', status: 'planning' }))
   const change = (change: ProjectChange['change']) =>
     projects.change(id, ProjectChange.parse({ revision: projects.detail(id).revision, change }))
   const owner = change({ kind: 'new-member', value: { name: 'Owner', accounts: [] } }).members[0]!
@@ -344,14 +349,25 @@ it('releases recorded work starts when the prerequisite passes review and keeps 
     reportedFor: other.id, workStarted: true })).toMatchObject({ status: 200 })
   expect(read(planned.id).status).toBe('todo')
   expect(read(planned.id).pendingWorkStart).toBeUndefined()
+  expect(projects.detail(id).status).toBe('planning')
   const actual = { messageId: 'actual', summary: 'Analyzed the first available results', reportedFor: owner.id, workStarted: true }
   expect(await progress(downstream.id, actual)).toMatchObject({ status: 200, body: { workStarted: true } })
   expect(await progress(downstream.id, actual)).toMatchObject({ status: 200 })
-  expect(read(downstream.id)).toMatchObject({ status: 'todo', pendingWorkStart: expect.any(String), progress: [{ workStarted: true }] })
+  expect(projects.detail(id).status).toBe('active')
+  expect(read(downstream.id)).toMatchObject({ status: 'in-progress', blockedBy: [upstream.id], progress: [{ workStarted: true }] })
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy,
+    sources: { ...settings.policy.sources, request: { allowed: [{ id: 'local' }] } } } })
+  expect(await h.api('POST', `projects/${id}/tasks/${downstream.id}/run`, { revision: projects.detail(id).revision }))
+    .toMatchObject({ status: 409, body: { error: expect.stringContaining('dependencies') } })
+  await h.api('POST', `projects/${id}/tasks/${downstream.id}/deliveries`, { messageId: 'too-early', summary: 'Preliminary analysis' })
+  await h.runtime.idle()
+  expect(read(downstream.id).status).toBe('in-progress')
+  expect(read(downstream.id).reviews).toBeUndefined()
   expect(await h.api('POST', `projects/${id}/tasks/${upstream.id}/deliveries`, { messageId: 'input', summary: 'Input exported' })).toMatchObject({ status: 200 })
   await h.runtime.idle()
   expect(read(upstream.id).status).toBe('in-review')
-  expect(read(downstream.id).status).toBe('todo')
+  expect(read(downstream.id).status).toBe('in-progress')
   await decideCurrent(h, id, upstream.id)
   expect(read(downstream.id)).toMatchObject({ status: 'in-progress', executionStartedAt: expect.any(String), blockedBy: [upstream.id] })
   expect(read(downstream.id).pendingWorkStart).toBeUndefined()
@@ -359,6 +375,51 @@ it('releases recorded work starts when the prerequisite passes review and keeps 
   change({ kind: 'task-status', id: downstream.id, status: 'todo' })
   expect(await progress(downstream.id, actual)).toMatchObject({ status: 200 })
   expect(read(downstream.id).status).toBe('todo')
+})
+
+it('recovers deferred start evidence once and preserves an explicit project pause', () => {
+  directory = mkdtempSync(join(tmpdir(), 'project-start-recovery-'))
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  try {
+    const projects = new Projects(store)
+    const deferred = (name: string) => {
+      const project = projects.create(ProjectInput.parse({ name, status: 'paused' }))
+      const changed = projects.change(project.id, ProjectChange.parse({ revision: project.revision,
+        change: { kind: 'task', value: { title: 'Analyze the first fixture' } } }))
+      projects.recordProgress(project.id, changed.tasks[0]!.id, { summary: 'Analyzed the first fixture', workStarted: true },
+        { actorId: null, source: 'request', messageId: name })
+      return store.get(KV.projects.project(project.id))!
+    }
+    const planning = deferred('Old planning')
+    store.set(KV.projects.project(planning.id), { ...planning, status: 'planning' })
+    const paused = deferred('Paused')
+    projects.recoverReportedStarts()
+    const started = projects.detail(planning.id)
+    expect(started).toMatchObject({ status: 'active', revision: planning.revision + 1, tasks: [{ status: 'in-progress' }] })
+    expect(projects.detail(paused.id)).toMatchObject({ status: 'paused', revision: paused.revision, tasks: [{ status: 'todo' }] })
+    projects.recoverReportedStarts()
+    expect(projects.detail(planning.id)).toEqual(started)
+  } finally { store.close() }
+})
+
+it('requires confirmed cancellation and preserves the evidence of a pending review', async () => {
+  const h = host = await startRuntime()
+  const projects = new Projects(h.runtime.store)
+  const project = projects.create(ProjectInput.parse({ name: 'Delivery', status: 'planning' }))
+  const task = projects.change(project.id, ProjectChange.parse({ revision: project.revision,
+    change: { kind: 'task', value: { title: 'Prepare evidence' } } })).tasks[0]!
+  const path = `projects/${project.id}`
+  await h.api('POST', `${path}/tasks/${task.id}/deliveries`, { messageId: 'first-result', summary: 'Evidence is ready' })
+  await h.runtime.idle()
+  const ready = projects.detail(project.id)
+  expect(ready).toMatchObject({ status: 'active', tasks: [{ status: 'in-review', reviews: [{ status: 'pending' }] }] })
+  const change = (change: ProjectChange['change']) => h.api('POST', `${path}/changes`, { revision: ready.revision, change })
+  expect(await change({ kind: 'task-status', id: task.id, status: 'todo' })).toMatchObject({ status: 409 })
+  expect(await change({ kind: 'task-status', id: task.id, status: 'cancelled' })).toMatchObject({ status: 409 })
+  expect(await change({ kind: 'task-cancel', id: task.id, reason: ' ' })).toMatchObject({ status: 400 })
+  expect(await change({ kind: 'task-cancel', id: task.id, reason: 'Replaced by an equivalent delivery' })).toMatchObject({ status: 200,
+    body: { tasks: [{ status: 'cancelled', cancellation: { reason: 'Replaced by an equivalent delivery' },
+      reviews: [{ status: 'superseded', evidence: { summary: 'Evidence is ready' } }] }] } })
 })
 
 it('dispatches a project task through the runtime and returns the ticket question and result to the task', async () => {

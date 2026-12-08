@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { once } from 'node:events'
-import { get } from 'node:http'
+import { get, request } from 'node:http'
 import { BlockList } from 'node:net'
 import { z } from 'zod'
 import { projectHttpServer, registerHttp } from '../src/app/http.ts'
@@ -163,6 +163,16 @@ it('admits a preview client only when its network is enabled and still checks th
       expect(await call('/orchestrator/projects')).toBe(expected)
       expect(await call('/orchestrator/api/projects')).toBe(expected)
       expect(await call('/orchestrator/api/projects', 'http://other.example.com')).toBe(403)
+      const cancel = await new Promise<number | undefined>((resolve, reject) => {
+        const req = request(
+          `http://127.0.0.1:${address.port}/orchestrator/api/projects/project/changes`,
+          { method: 'POST', headers: { host: previewHost, origin: `http://${previewHost}`, 'x-orchestrator-request': '1' } },
+          response => { response.resume(); resolve(response.statusCode) },
+        )
+        req.on('error', reject)
+        req.end(JSON.stringify({ revision: 0, change: { kind: 'task-cancel', id: 'task', reason: 'Changed scope' } }))
+      })
+      expect(cancel).toBe(403)
     } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
   }
 })
@@ -188,7 +198,7 @@ it('reports delivery review availability independently of execution and explains
   const path = 'projects/project/tasks/task/reviews/review'
   const preview = serve({ store: {}, projectExecution: () => ({ state: 'planning' }) })
   expect(await preview('GET', 'projects/execution')).toEqual({ status: 200, body: {
-    state: 'planning', deliveryReviewAvailable: false,
+    state: 'planning', deliveryReviewAvailable: false, taskCancellationAvailable: true,
   } })
   for (const endpoint of [path, 'projects/project/tasks/task/deliveries']) {
     expect(await preview('POST', endpoint, {})).toEqual({ status: 409, body: {
@@ -199,7 +209,7 @@ it('reports delivery review availability independently of execution and explains
   const full = serve({ store: {}, projectExecution: () => ({ state: 'paused' }),
     projectReviews: { decide: () => ({ outcome: 'accepted' }) } })
   expect(await full('GET', 'projects/execution')).toEqual({ status: 200, body: {
-    state: 'paused', deliveryReviewAvailable: true,
+    state: 'paused', deliveryReviewAvailable: true, taskCancellationAvailable: true,
   } })
   expect(await full('POST', path, { messageId: 'test', outcome: 'accepted', reason: 'Verified the delivery' }))
     .toEqual({ status: 200, body: { outcome: 'accepted' } })
