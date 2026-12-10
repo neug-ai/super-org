@@ -24,4 +24,6 @@
 
 ## 验证主动 @
 
-在授权测试群登记一个测试账号，将一项测试任务分配给该成员。等待会话 webhook 过期，定时触发定向进展跟进。查看同一条提醒在群里是否显示可点开的 `@姓名`，收件人是否收到「有人 @ 你」，并核对只有一条提醒。会话 webhook 缺失时也应验证。可用 `DINGTALK_PROACTIVE_MENTION=group-api` 比较主动群发，同时保留普通回执卡片。通知回执的「已请求原生 @」用于核对发送路径，客户端效果由收件人确认。
+主动定向提醒使用钉钉内置的 [普通版互动卡片](https://open.dingtalk.com/document/orgapp/robots-send-interactive-cards)。发送时按[钉钉 Stream SDK 的做法](https://github.com/open-dingtalk/dingtalk-stream-sdk-python/blob/main/dingtalk_stream/chatbot.py)在 `sendOptions.atUserListJson` 指定接收人的企业用户 ID 和昵称，`atAll` 为 false。普通 AI 回执沿用原模板。
+
+在授权测试群登记一个测试账号，将一项测试任务分配给该成员。等待会话 webhook 过期，定时触发定向进展跟进。查看同一条提醒在群里是否显示可点开的 `@姓名`，收件人是否收到「有人 @ 你」，并核对只有一条提醒。会话 webhook 缺失时也应验证。可用 `DINGTALK_PROACTIVE_MENTION=group-api` 比较主动群发，同时保留普通回执卡片。通知回执的「已请求原生 @」及通道 `standard-card` 用于核对发送路径，客户端效果由收件人确认。

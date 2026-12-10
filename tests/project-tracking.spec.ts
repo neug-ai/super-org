@@ -58,6 +58,7 @@ async function pilot(start: string, configure = true, proactiveMention: DingTalk
     const parsed = new URL(url)
     if (parsed.pathname.endsWith('/accessToken')) return Response.json({ accessToken: 'fixture-token', expireIn: 7200 })
     if (parsed.hostname === 'oapi.dingtalk.com' && parsed.pathname === '/robot/send') return Response.json({ errcode: 0 })
+    if (parsed.pathname === '/v1.0/im/v1.0/robot/interactiveCards/send') return Response.json({ processQueryKey: 'standard-receipt' })
     if (parsed.pathname === '/v1.0/robot/groupMessages/send') return Response.json({ processQueryKey: 'fixture-accepted' })
     throw new Error('Unexpected Mock DingTalk HTTP route')
   })
@@ -305,15 +306,23 @@ it('rejects hallucinated references and drops a stale reminder that was waiting 
   assertions()
 })
 
-it('reports unavailable @ for an expired session without proactive delivery instead of posting a group message', async () => {
-  const { h, id, task, owner, propose, advance, send } = await pilot('09:55', true, 'card')
+it('sends one scheduled StandardCard to the task owner with an expired session and no AI template', async () => {
+  const { h, id, task, owner, propose, advance, http, runtime, events } = await pilot('09:55', true, 'card')
+  http.mockClear() // The fixture already submitted a different task for review.
   propose.mockResolvedValueOnce(suggest(task.id, owner('丙'), `task:${task.id}`))
   await advance('10:00')
-  expect(send()).toEqual([])
+  runtime.projectTracking.recover(); await runtime.idle()
+  const sent = http.mock.calls.filter(([url]) => String(url).endsWith('/interactiveCards/send'))
+  expect(sent).toHaveLength(1)
+  const body = JSON.parse(String(sent[0]![1]?.body))
+  expect(body).toMatchObject({ openConversationId: group, robotCode: 'fixture-robot', cardTemplateId: 'StandardCard' })
+  expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'carol', nickName: '丙' }])
+  expect(JSON.parse(body.cardData).contents[0].text).toContain(question)
   const history = (await h.api('GET', `projects/${id}/history`)).body
-  expect(history).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'dropped',
-    mentionStatus: 'unavailable', mentionReason: 'transportUnavailable', dropped: expect.objectContaining({ reason: 'mentionUnavailable' }),
-    origin: expect.objectContaining({ taskId: task.id }) })]) })
+  expect(history).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
+    transport: 'standard-card', mentionStatus: 'requested', origin: expect.objectContaining({ taskId: task.id }) })]) })
+  const { receiptId } = events('tracking.check.resolved')[0]!.data as { receiptId: string }
+  expect(runtime.store.receipts.get(receiptId)?.providerReceiptId).toBe('standard-receipt')
 })
 
 it('recovers an offline schedule once from the same SQLite state and keeps its original cadence', async () => {

@@ -405,6 +405,30 @@ it('continues DingTalk conversation, reads local knowledge, and retains project 
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('我已识别这份钉钉文档链接。打开正文仍需要文档访问权限。') }))
     expect(h.runtime.projectAgent!.runs(id)[0]?.steps).toEqual([])
 
+    // The original was never sent to the bot. The owner quotes it and explicitly asks to save the progress.
+    const earlier = h.runtime.projectAgent!.runs(id).find(run => run.message.nativeMessageId === 'document-card')!
+    const report = `已核对四个相同数字的合并和计分规则。 ${materialReference(earlier.id)} #012345abcdef`
+    const quotedProgress = { senderStaffId: 'new-member', senderId: 'opaque-new-member',
+      text: { content: '登记一下昨天的任务进度', isReplyMsg: true, repliedMsg: {
+        msgId: 'unsaved-original', msgType: 'text', senderId: 'opaque-new-member', content: { text: report },
+      } } }
+    propose.mockImplementationOnce(async prompt => {
+      const context = JSON.parse(prompt.split('\n\n').at(-1)!)
+      expect(context.message).toMatchObject({ text: quotedProgress.text.content, quoted: '',
+        inlineQuote: { text: report, fromCurrentSender: true }, replyToNativeMessageId: 'unsaved-original' })
+      expect(context.message.reviewId).toBeUndefined()
+      expect(context.reference).toEqual({ quote: 'inline', links: [] })
+      return { calls: [call('progress.record', { taskId: task.id, summary: '昨天已核对四个相同数字的合并和计分规则。', workStarted: true })], reply: '' }
+    })
+    await deliver('quote-progress', quotedProgress)
+    await deliver('quote-progress', quotedProgress)
+    await h.runtime.idle()
+    const progressRun = h.runtime.projectAgent!.runs(id).find(run => run.message.nativeMessageId === 'quote-progress')!
+    expect(progressRun.steps.flatMap(step => step.calls.map(call => call.tool))).toEqual(['progress.record'])
+    expect(projects.detail(id).tasks[0]).toMatchObject({ id: task.id, status: 'in-progress', progress: [
+      { actorId: newMember.id, messageId: progressRun.message.messageId, summary: '昨天已核对四个相同数字的合并和计分规则。' },
+    ] })
+
     // A chat-record card forwarded from another conversation was never stored as a project message.
     const preview = { title: '群聊的聊天记录', summary: '成员甲：请比较两种流水线调度。\n成员乙：先核实显存约束。' }
     const fakeMarker = '〔资料 00000000000000000000000000000000〕'

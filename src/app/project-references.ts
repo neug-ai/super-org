@@ -54,7 +54,7 @@ export function resolveProjectReferences(store: Store, message: ProjectMessage, 
   const sourceLinks = source?.references?.links ?? (source ?
     [...(source.message.quotedDocumentLinks ?? []), ...sharedLinks(source.message.text)] : [])
   const links = [...new Set([...quotedDocumentLinks, ...sharedLinks(text), ...sourceLinks])].slice(0, limit)
-  const inline = !!(quotedDocumentLinks.length || quoted.trim() || message.attachments?.length)
+  const inline = !!(message.inlineQuote || quotedDocumentLinks.length || quoted.trim() || message.attachments?.length)
   const preview = message.quotedPreview ?? source?.references?.preview ?? source?.message.quotedPreview
   return { links, ...(preview && { preview }), attachments: source ? referencedAttachments(source) : [],
     ...(source && { message: { id: source.id, text: source.message.text.slice(0, 1500) } }),

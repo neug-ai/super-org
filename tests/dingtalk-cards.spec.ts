@@ -46,6 +46,29 @@ async function receipt() {
   return pending
 }
 const requestBody = (call: number) => JSON.parse(http.mock.calls[call]![1].body)
+it.each([
+  { msgType: 'text', content: { text: ' #012345abcdef 阶段完成。 ' }, text: '#012345abcdef 阶段完成。' },
+  { msgType: undefined, content: { text: '已有产出。' }, text: '已有产出。' },
+  { msgType: undefined, content: 'opaque', text: undefined },
+  { msgType: 'text', content: '42', text: '42' },
+  { msgType: 'richText', content: JSON.stringify({ richText: [{ text: '基线已跑通。' }, { type: 'br' },
+    { text: '明天复核。' }, { pictureDownloadCode: 'opaque' }] }), text: '基线已跑通。\n明天复核。' },
+  { msgType: 'richText', content: { richText: [{ type: 'picture', pictureDownloadCode: 'opaque' }] }, text: undefined },
+  { msgType: 'text', content: { unknownMsgType: 'encrypted' }, text: undefined },
+  { msgType: 'file', content: { fileName: 'report.pdf' }, text: undefined },
+  { msgType: 'chatRecord', content: { text: 'hidden' }, text: undefined },
+])('keeps readable member quotes separate from routing ($msgType / $text)', ({ msgType, content, text }) => {
+  const parsed = dingTalkTrigger({ ...raw, senderId: 'requester',
+    content: JSON.stringify({ isReplyMsg: true, repliedMsg: { msgType, content, senderId: 'other', msgId: 'original' } }) }, context)
+  expect(parsed?.trigger.meta.inlineQuote).toEqual(text ? { text, fromCurrentSender: false } : undefined)
+  expect(parsed?.trigger.meta.replyToBotText).toBeUndefined()
+  expect(parsed?.trigger.meta.ticketReference).toBeUndefined()
+})
+it('marks a bounded copy of a long quote and leaves unknown authorship unspecified', () => {
+  const parsed = dingTalkTrigger({ ...raw, text: { content: '记录', isReplyMsg: true,
+    repliedMsg: { msgType: 'text', content: { text: '字'.repeat(9000) } } } }, context)
+  expect(parsed?.trigger.meta.inlineQuote).toEqual({ text: '字'.repeat(8000), truncated: true })
+})
 it('delivers an unthreaded project notice to the group when cards are enabled', async () => {
   const request = vi.fn(async (url: string) => new Response(JSON.stringify(
     url.endsWith('/accessToken') ? { accessToken: 'token' } : { processQueryKey: 'sent' },
@@ -136,25 +159,30 @@ it('blocks required mentions with no capable transport and names the recipient i
 })
 
 it.each([
-  { spaceId: 'group', success: true, outcome: 'requested' },
-  { spaceId: 'group', success: false, outcome: 'unavailable' },
-  { spaceId: 'other-group', success: true, outcome: 'unknown' },
-])('separates a card request from its group result ($outcome)', async ({ spaceId, success, outcome }) => {
-  const request = vi.fn(async (url: string, _init?: RequestInit) => Response.json(
-    url.endsWith('/accessToken') ? token : { success: true, result: { deliverResults: [{ spaceId, success, carrierId: 'card-1' }] } },
-  ))
+  { response: { processQueryKey: 'card-1' }, status: 200, outcome: 'requested' },
+  { response: { code: 'invalid.user' }, status: 400, outcome: 'unavailable' },
+  { response: {}, status: 200, outcome: 'unknown' },
+  { response: { success: true, result: { deliverResults: [{ spaceId: 'group', success: true }] } }, status: 200, outcome: 'unknown' },
+])('uses the built-in card recipient list and checks its own API receipt ($outcome)', async ({ response, status, outcome }) => {
+  const request = vi.fn(async (url: string, _init?: RequestInit) => url.endsWith('/accessToken')
+    ? Response.json(token) : Response.json(response, { status }))
+  // A published template may coexist with the built-in notification card.
   const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'template.schema')
   const notice = mentionNotice()
   const result = await bot.send(notice)
-  expect(result).toMatchObject({ mentionStatus: outcome, transport: 'ai-card' })
+  expect(result).toMatchObject({ mentionStatus: outcome, transport: 'standard-card' })
   expect(result).not.toHaveProperty('nativeMention')
   const [url, init] = request.mock.calls[1]!
-  expect(url).toBe('https://api.dingtalk.com/v1.0/card/instances/createAndDeliver')
-  expect(JSON.parse(String(init?.body))).toMatchObject({ openSpaceId: 'dtv1.card//IM_GROUP.group',
-    imGroupOpenDeliverModel: { robotCode: 'client', atUserIds: { reviewer: 'Reviewer' } },
-    cardData: { cardParamMap: { markdown: '请 Reviewer 查看\n\n请更新任务进度', flowStatus: '3' } } })
+  expect(url).toBe('https://api.dingtalk.com/v1.0/im/v1.0/robot/interactiveCards/send')
+  const body = JSON.parse(String(init?.body))
+  expect(body).toMatchObject({ cardTemplateId: 'StandardCard', cardBizId: expect.any(String), openConversationId: 'group',
+    robotCode: 'client', sendOptions: { atAll: false } })
+  expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'reviewer', nickName: 'Reviewer' }])
+  expect(JSON.parse(body.cardData).contents).toEqual([{ type: 'markdown', id: 'notice', text: '请 Reviewer 查看\n\n请更新任务进度' }])
   if (outcome === 'requested') expect(result).toMatchObject({ providerReceiptId: 'card-1' })
   else expect(result).toHaveProperty('notDelivered')
+  await bot.send(notice)
+  expect(request).toHaveBeenCalledTimes(2)
 })
 
 it('does not send a second notice after an ambiguous request or process restart', async () => {

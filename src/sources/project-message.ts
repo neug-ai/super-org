@@ -12,10 +12,18 @@ export const ProjectQuotePreview = z.strictObject({
   summary: z.string().trim().min(1).max(1500).optional(),
 }).refine(value => !!(value.title || value.summary), 'A quote preview needs a title or summary')
 export type ProjectQuotePreview = z.output<typeof ProjectQuotePreview>
+export const maxInlineQuoteText = 8000
+/** Evidence carried by the current callback. Never use it for ticket, review or material routing. */
+export const ProjectInlineQuote = z.strictObject({
+  text: z.string().trim().min(1).max(maxInlineQuoteText),
+  truncated: z.literal(true).optional(),
+  fromCurrentSender: z.boolean().optional(),
+})
 
 export const ProjectMessage = z.strictObject({
   projectId: id, messageId: id, actorId: id.nullable(), text: z.string().trim().min(1).max(26000),
   quoted: z.string().max(16000).default(''),
+  inlineQuote: ProjectInlineQuote.optional(),
   quotedPreview: ProjectQuotePreview.optional(),
   reviewId: id.optional(),
   sentAt: z.iso.datetime().optional(),

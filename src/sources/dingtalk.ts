@@ -9,8 +9,8 @@ import { enrollmentIntent, isMeetingMinutes, meetingClarification, meetingEviden
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream'
 import { z } from 'zod'
 import { type ProjectConversationSource, type SourceDelivery, type SourceKind } from './kind.ts'
-import { maxProjectAttachments, ProjectQuotePreview, projectMessageReceived, type MessageAttachment, type ProjectMessage } from './project-message.ts'
-import { DingTalkCards, DingTalkDeliveryError } from './dingtalk-cards.ts'
+import { maxInlineQuoteText, maxProjectAttachments, ProjectInlineQuote, ProjectQuotePreview, projectMessageReceived, type MessageAttachment, type ProjectMessage } from './project-message.ts'
+import { DingTalkCards, DingTalkDeliveryError, sendStandardMentionCard } from './dingtalk-cards.ts'
 import { AttachmentReadError, maxAttachmentBytes, readAttachmentText, supportedAttachment } from '../app/attachment-text.ts'
 import type { LinkedDocumentReader } from '../app/project-attachments.ts'
 
@@ -69,6 +69,7 @@ export function dingTalkProjects(conversationId: string, projectId: string, proj
     const result = submitProjectConversation(agent, projects, projectId, memberId, corpId, {
       messageId: trigger.id, channel: trigger.channel, text: trigger.text,
       quotedPreview: ProjectQuotePreview.safeParse(trigger.meta.quotedPreview).data,
+      inlineQuote: ProjectInlineQuote.safeParse(trigger.meta.inlineQuote).data,
       quoted: typeof trigger.meta.replyToBotText === 'string' ? trigger.meta.replyToBotText : '',
       sentAt: trigger.at, nativeMessageId: typeof trigger.meta.messageId === 'string' ? trigger.meta.messageId : undefined,
       replyToNativeMessageId: typeof trigger.meta.replyToMessageId === 'string' ? trigger.meta.replyToMessageId : undefined,
@@ -174,7 +175,7 @@ const AtUser = z.object({ dingtalkId: optionalIdentity, staffId: z.string().min(
 const deliveries = family<SourceDelivery & { messageId: string; format: string; transport: string; messageType: string; at: string }, [string]>('dingtalk-last-delivery:')
 const mentionAttempts = family<SourceDelivery & { dispatching?: true }, [string]>('dingtalk-mention-attempt:')
 export type DingTalkProactiveMention = 'group-api' | 'card'
-type DingTalkTransport = 'session-webhook' | 'application-group-api' | 'ai-card'
+type DingTalkTransport = 'session-webhook' | 'application-group-api' | 'ai-card' | 'standard-card'
 const Message = z.object({ msgId: z.string().min(1), conversationId: z.string().min(1),
   conversationType: z.string(), isInAtList: z.boolean().optional(), senderStaffId: z.string().min(1),
   senderCorpId: z.string().min(1), senderNick: z.string().optional(), chatbotUserId: z.string().optional(), senderId: z.string().optional(),
@@ -191,29 +192,46 @@ export const ticketReference = (text: string): string | undefined => /(?:^|\s)#(
 export const label = (id: string): string => `#${id.slice(0, 12)}`
 const picturePlaceholder = '[图片附件]'
 /** Projects the platform's body into text without treating a wire-format type as an admission rule. */
-function contentText(value: unknown): string {
+function contentText(value: unknown, textOnly = false, depth = 0): string {
+  if (depth > 16) return ''
+  const nested = (part: unknown) => contentText(part, textOnly, depth + 1)
   if (typeof value === 'string') {
     try {
       const parsed: unknown = JSON.parse(value)
-      return parsed && typeof parsed === 'object' ? contentText(parsed) : value
+      return parsed && typeof parsed === 'object' ? nested(parsed) : value
     } catch { return value }
   }
-  if (Array.isArray(value)) return value.map(contentText).join('')
+  if (Array.isArray(value)) return value.map(nested).join('')
   if (!value || typeof value !== 'object') return ''
   const body = value as Record<string, unknown>
-  if (Array.isArray(body.richText)) return contentText(body.richText)
+  if (Array.isArray(body.richText)) return nested(body.richText)
   if (typeof body.text === 'string') return body.text
-  if (body.text && typeof body.text === 'object') return contentText(body.text)
+  if (body.text && typeof body.text === 'object') return nested(body.text)
   if (typeof body.content === 'string') return body.content
+  if (body.type === 'br') return '\n'
+  if (textOnly) return body.type === 'picture' || body.pictureDownloadCode ? '\n' : ''
   if (typeof body.recognition === 'string') return body.recognition
   if (typeof body.unknownMsgType === 'string') return body.unknownMsgType
-  if (body.type === 'br') return '\n'
   if (body.type === 'picture' || body.pictureDownloadCode) return `\n${picturePlaceholder}\n`
   if (typeof body.fileName === 'string') return `[文件附件：${body.fileName}，内容尚未下载或解析]`
   return ''
 }
 const QuotedMessage = z.object({ msgId: z.string().optional(), senderId: z.string().optional(),
   msgType: z.string().optional(), content: z.unknown().optional() })
+
+function inlineTextQuote(quote: z.output<typeof QuotedMessage> | undefined, senderId?: string): ProjectMessage['inlineQuote'] {
+  if (!quote) return
+  if (!quote.msgType) {
+    // Some clients omit the type. Only accept an explicit, recognizable text body in that case.
+    if (!quote.content || typeof quote.content !== 'object' || !('text' in quote.content || 'richText' in quote.content)) return
+  } else if (quote.msgType !== 'text' && quote.msgType !== 'richText') return
+  // Never turn a placeholder for an image, file or unknown message into evidence of readable prose.
+  const text = contentText(quote.content, true).trim()
+  if (!text) return
+  return { text: text.slice(0, maxInlineQuoteText), ...(text.length > maxInlineQuoteText && { truncated: true }),
+    ...(senderId && quote.senderId && { fromCurrentSender: senderId === quote.senderId }) }
+}
+
 function quotedMessage(head: Record<string, unknown>) {
   for (let container of [head.text, head.content]) {
     if (typeof container === 'string') {
@@ -352,6 +370,7 @@ export function dingTalkTrigger(raw: unknown, context: SourceContext): {
   const documentLinks = quotedDocumentLinks(quote)
   const preview = chatRecordPreview(quote)
   const replyToBot = !!quote?.senderId && !!message.chatbotUserId && quote.senderId === message.chatbotUserId
+  const inlineQuote = !replyToBot && inlineTextQuote(quote, message.senderId)
   const botQuote = replyToBot && quote.msgType !== 'chatRecord' ? quotedText(quote.content) : ''
   const directReference = ticketReference(text)
   const reference = directReference ?? ticketReference(botQuote)
@@ -377,6 +396,7 @@ export function dingTalkTrigger(raw: unknown, context: SourceContext): {
         ...(quote ? { replyToMessageId: quote.msgId, replyToMessageType: quote.msgType, replyToBot } : {}),
         ...(documentLinks.length && { quotedDocumentLinks: documentLinks }),
         ...(preview && { quotedPreview: preview }),
+        ...(inlineQuote && { inlineQuote }),
         ...(botQuote ? { replyToBotText: botQuote.slice(0, 8000) } : {}),
         ...(reference ? { referenceSource: directReference ? 'text' : 'quote' } : {}),
         ...(reference ? { ticketReference: reference, referenceResolved: matches.length === 1 } : {}) } },
@@ -647,7 +667,7 @@ export class DingTalk {
     } finally { await stream.cancel() }
   }
   private recordDelivery(message: OutboundMessage, transport: DingTalkTransport, format: 'text' | 'markdown', details: SourceDelivery = {}) {
-    const messageType = transport === 'ai-card' ? 'card' : transport === 'session-webhook' ? format
+    const messageType = transport === 'standard-card' ? 'StandardCard' : transport === 'ai-card' ? 'card' : transport === 'session-webhook' ? format
       : format === 'markdown' ? 'sampleMarkdown' : 'sampleText'
     this.context.state.set(deliveries(message.channel.address.conversationId!), {
       ...details, messageId: message.id, format, transport, messageType, at: new Date().toISOString(),
@@ -692,7 +712,7 @@ export class DingTalk {
     const group = conversationId!
     const robotCode = route?.robotCode ?? this.credentials.clientId
     const proactive = this.proactiveMention === 'group-api' ? 'application-group-api'
-      : this.cards && name ? 'ai-card' : undefined
+      : (this.proactiveMention === 'card' || this.cards) && name ? 'standard-card' : undefined
     const available = (): DingTalkTransport | undefined => {
       if (!userId) return
       if ((triggerId || !proactive) && activeSessionWebhook(route)) return 'session-webhook'
@@ -709,11 +729,11 @@ export class DingTalk {
     const transmit = async (transport: DingTalkTransport, text: string, mention?: string, webhook?: URL,
       mentionReason?: SourceDelivery['mentionReason']): Promise<SourceDelivery> => {
       // Reserve a stable attempt before the HTTP call. A timeout or process interruption cannot prove it never arrived.
-      const markdown = transport === 'ai-card' || (!mention && message.format === 'markdown')
+      const markdown = transport === 'standard-card' || (!mention && message.format === 'markdown')
       if (text.length > 4000) throw new Error('DingTalk result exceeds 4000 characters; provide a brief result and a link')
       this.context.state.set(attempt, { transport, dispatching: true })
-      const providerReceiptId = transport === 'ai-card'
-        ? await this.cards!.sendMentionNotice(message.id, { conversationId: group, robotCode, userId: mention!, name: name! }, { title, text })
+      const providerReceiptId = transport === 'standard-card'
+        ? await sendStandardMentionCard(this.http, token, message.id, { conversationId: group, robotCode, userId: mention!, name: name! }, { title, text })
         : await this.sendIm(group, robotCode, token, webhook, { title, text, markdown }, mention)
       const result: SourceDelivery = { transport, providerReceiptId, mentionStatus: mention ? 'requested' : 'text', mentionReason }
       this.context.state.set(attempt, result)
@@ -820,8 +840,9 @@ export function dingTalkKind(send: (message: OutboundMessage) => Promise<SourceD
     },
     channel: {
       formats: ['text', 'markdown'],
-      transports: ['session-webhook (text/markdown)', 'application-group-api (sampleText/sampleMarkdown)'],
-      documentation: ['https://open.dingtalk.com/document/orgapp/types-of-messages-sent-by-robots', 'https://open.dingtalk.com/document/robots/custom-robot-access'],
+      transports: ['session-webhook (text/markdown)', 'application-group-api (sampleText/sampleMarkdown)', 'standard-card (native recipient list)', 'ai-card (template replies)'],
+      documentation: ['https://open.dingtalk.com/document/orgapp/types-of-messages-sent-by-robots', 'https://open.dingtalk.com/document/robots/custom-robot-access',
+        'https://open.dingtalk.com/document/orgapp/robots-send-interactive-cards'],
       deliveryInfo: (host, channel) => channel.address.conversationId ? host.state.get(deliveries(channel.address.conversationId)) : undefined,
       send: async (_host, message) => (await send(message)) ?? 'sent',
       link: () => ({ url: '', label: { zh: '钉钉群', en: 'DingTalk group' } }),
