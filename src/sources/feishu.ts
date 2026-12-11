@@ -373,18 +373,20 @@ const gone = (error: unknown): boolean => error instanceof CliError && error.cod
 /** Replies in the topic of the target message; Feishu keeps at most one reply per idempotency key (the outgoing message's `message.id`). */
 export async function sendFeishu(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone' | SourceDelivery> {
   const { messageId, chatId, mentionUserId } = message.channel.address
+  const userIds = message.mentions?.map(item => item.userId) ?? (mentionUserId ? [mentionUserId] : [])
   const text = checkedImText(message.text)
   let args: string[]
-  if (messageId) args = ['im', '+messages-reply', '--message-id', messageId, '--markdown', text, '--reply-in-thread']
-  else if (message.kind === 'notice' && /^oc_[\w-]+$/.test(chatId ?? '') && (!mentionUserId || /^ou_[\w-]+$/.test(mentionUserId))) {
-    const content = mentionUserId ? `<at user_id="${mentionUserId}"></at> ${text.replaceAll('<', '＜')}` : text
-    args = ['im', '+messages-send', '--chat-id', chatId!, '--msg-type', 'text', '--content', JSON.stringify({ text: content })]
-  } else throw new Error('Missing Feishu message target')
+  if (userIds.some(id => !/^ou_[\w-]+$/.test(id))) throw new Error('Invalid Feishu mention target')
+  const content = userIds.length ? `${userIds.map(id => `<at user_id="${id}"></at>`).join(' ')} ${text.replaceAll('<', '＜')}` : text
+  const payload = ['--msg-type', 'text', '--content', JSON.stringify({ text: content })]
+  if (messageId) args = ['im', '+messages-reply', '--message-id', messageId, ...(userIds.length ? payload : ['--markdown', text]), '--reply-in-thread']
+  else if (message.kind === 'notice' && /^oc_[\w-]+$/.test(chatId ?? '')) args = ['im', '+messages-send', '--chat-id', chatId!, ...payload]
+  else throw new Error('Missing Feishu message target')
   try {
     const receipt = await host.commands.lark<{ message_id?: unknown } | undefined>([...args, '--idempotency-key', message.id])
     if (typeof receipt?.message_id === 'string' && /^om_[\w-]{1,295}$/.test(receipt.message_id))
-      return { nativeMessageId: receipt.message_id, ...(mentionUserId && { nativeMention: !messageId }) }
-    if (mentionUserId) return { nativeMention: !messageId }
+      return { nativeMessageId: receipt.message_id, ...(userIds.length > 0 && { nativeMention: true }) }
+    if (userIds.length) return { nativeMention: true }
   }
   catch (error) {
     if (gone(error)) return 'gone'

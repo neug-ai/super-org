@@ -43,7 +43,7 @@ export interface ProjectToolContext {
   /** Original files and links resolved for this turn by the project Agent. */
   executionMaterials?: ExecutionMaterials
 }
-export interface ProjectToolResult { summary: string; data?: unknown; replyChannel?: ChannelRef; replyMention?: string; completion?: 'effect' }
+export interface ProjectToolResult { summary: string; data?: unknown; replyChannel?: ChannelRef; replyMention?: string; participantId?: string; completion?: 'effect' }
 type ToolAvailability = Pick<ProjectToolContext, 'channel' | 'projectId' | 'messageId' | 'actorId' | 'event' | 'mentions'>
 export interface ProjectOperation {
   name: string
@@ -185,7 +185,7 @@ export class ProjectTools {
           : current.status === 'in-progress' ? '已记录实际进展，任务当前为进行中。'
             : current.status === 'todo' && current.pendingWorkStart ? '已记录实际进展。项目仍暂停，恢复后会自动同步任务状态。'
               : '已记录任务进展。'
-        return { summary, data: { ...progress, taskStatus: current.status, projectStatus: project.status } }
+        return { summary, participantId: context.actorId ?? undefined, data: { ...progress, taskStatus: current.status, projectStatus: project.status } }
       }))
     this.register(operation('tracking.request', '成员明确要求检查并跟进任务进展时，发起指定任务的进展检查。只查状态直接回答；任务指代不清楚时追问。立即通知指定成员用 conversation.mention。只登记检查，不能承诺提醒已送达。',
       z.strictObject({ taskId: id, focus: z.string().trim().max(2000).default('') }), (context, { taskId, focus }) => {
@@ -193,12 +193,12 @@ export class ProjectTools {
         const event = host.tracking().request(context, taskId, focus)
         return { summary: '已登记进展检查，是否跟进以实际记录为准。', data: { eventId: event.id, taskId } }
       }))
-    this.register(operation('conversation.mention', '群成员本条消息明确要求立即 @ 或通知一名项目成员时，给最终的群回复附加原生提及。memberId 来自项目成员，指代不明时先问清。仅在正文提到姓名或建议下一步时直接回复。', z.strictObject({ memberId: id }),
+    this.register(operation('conversation.mention', '当前成员指定通知对象时，把这个项目成员 ID 加入最终群回复的收件人。其他与本次消息有关的成员由答复的 audience 一起给出。', z.strictObject({ memberId: id }),
       (context, { memberId }) => {
         if (context.event) throw new ProjectError(403, '群内显式 @ 需要成员在当前消息中提出。')
         try {
           const target = host.channels.mention(context.projectId, context.channel, memberId)
-          return { summary: `本条回复将尝试原生 @「${target.address.mentionUserName}」。`, replyMention: memberId }
+          return { summary: `本条回复将尝试原生 @「${target.address.mentionUserName}」。`, participantId: memberId }
         } catch (error) {
           if (!(error instanceof ProjectError)) throw error
           return { summary: error.message }
@@ -230,7 +230,7 @@ export class ProjectTools {
     this.register(operation('task.create', '新建一项任务。执行方式、人员、验收条件和依赖均由参数明确指定。', editable, (context, args) => {
       const result = change(context, { kind: 'task', value: args })
       const created = result.tasks.at(-1)!
-      return { summary: `已创建「${created.title}」`, data: created }
+      return { summary: `已创建「${created.title}」`, participantId: created.ownerId ?? undefined, data: created }
     }))
     this.register(operation('task.update', '修改现有任务，包括验收条件、分工、执行方式、截止日期和依赖。只改变提供的字段。',
       z.strictObject({ taskId: id, changes: patch }), (context, args) => {
@@ -240,7 +240,9 @@ export class ProjectTools {
         if (active && ['title', 'description', 'acceptance', 'executionMode', 'blockedBy', 'deliveryMode', 'pullRequestUrl', 'targetBranch'].some(field => field in fields))
           throw new ProjectError(409, 'This task is executing. Stop the current execution before changing its delivery scope.')
         const result = change(context, { kind: 'task', id: args.taskId, value: { ...TaskInput.strip().parse(current), ...fields } })
-        return { summary: `已更新「${current.title}」`, data: result.tasks.find(item => item.id === args.taskId) }
+        const updated = result.tasks.find(item => item.id === args.taskId)!
+        return { summary: `已更新「${current.title}」`, data: updated,
+          participantId: updated.ownerId !== current.ownerId ? updated.ownerId ?? undefined : undefined }
       }))
     this.register(operation('project.update', '更新项目说明、目标或推进状态。成员明确要求项目开工或恢复时可设 active，单独开工不会代替任务进度。',
       z.strictObject({ name: z.string().trim().min(1).max(200).optional(), description: z.string().max(20000).optional(),

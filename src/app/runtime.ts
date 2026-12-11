@@ -235,7 +235,6 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const planner = robotAgents ? () => robotAgents.planner(robotAgents.active(store.get(KV.runtime.robotPlanner))) : projectPlanner
       this.projectTracking = new ProjectTracking({ store, channels, effects, events: projectEvents, planner: () => this.projectPlanning?.planner,
-        recipient: (project, owner, preferredSource) => channels.target(project, owner, preferredSource),
         channelAllowed: channel => sources.channelAllowed(channel), notify: message => this.communication.notify(message),
         lifetime: this.lifetime, runnable: () => setup.configured() && !this.paused() && !this.closing() })
       if (planner) {

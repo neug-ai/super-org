@@ -24,7 +24,8 @@ const clock = (local: string) => new Date(`2026-11-19T${local}:00+08:00`)
 const done = (reply = '已登记，请查看推进记录。') => ({ calls: [], reply })
 const tool = (tool: string, args: object) => ({ calls: [{ tool, arguments: JSON.stringify(args) }], reply: '' })
 const data = (prompt: string) => JSON.parse(prompt.split('\n\n').at(-1)!)
-const suggest = (taskId: string, recipientId: string, ...evidenceRefs: string[]) => ({ suggestions: [{ taskId, recipientId, question,
+const suggest = (taskId: string, recipients: string | string[], ...evidenceRefs: string[]) => ({ suggestions: [{ taskId,
+  recipientIds: Array.isArray(recipients) ? recipients : [recipients], question,
   reason: '试玩版本待验收，测试人员现在可以确认设备和用例。', evidenceRefs }] })
 let host: Host | undefined
 afterEach(async () => {
@@ -54,10 +55,14 @@ async function pilot(start: string, configure = true, proactiveMention: DingTalk
   const task = change({ kind: 'task', value: { title: 'C 实机试玩', ownerId: owner('丙'), blockedBy: [upstream.id],
     executionMode: 'manual', acceptance: '键盘、触屏与重开', dueDate: '2026-11-20' } }).tasks[1]!
   const log = vi.fn()
-  const http = vi.fn(async (url: string | URL, _init?: RequestInit) => {
+  const http = vi.fn(async (url: string | URL, init?: RequestInit) => {
     const parsed = new URL(url)
     if (parsed.pathname.endsWith('/accessToken')) return Response.json({ accessToken: 'fixture-token', expireIn: 7200 })
     if (parsed.hostname === 'oapi.dingtalk.com' && parsed.pathname === '/robot/send') return Response.json({ errcode: 0 })
+    if (parsed.pathname === '/v1.0/card/instances/createAndDeliver') return Response.json({ success: true, result: {
+      outTrackId: JSON.parse(String(init?.body)).outTrackId,
+      deliverResults: [{ spaceType: 'IM_GROUP', spaceId: group, success: true, carrierId: 'group-card-receipt' }],
+    } })
     if (parsed.pathname === '/v1.0/robot/groupMessages/send') return Response.json({ processQueryKey: 'fixture-accepted' })
     throw new Error('Unexpected Mock DingTalk HTTP route')
   })
@@ -86,7 +91,7 @@ async function pilot(start: string, configure = true, proactiveMention: DingTalk
   const send = () => http.mock.calls.flatMap(([url, init]) => {
     if (String(url).endsWith('/accessToken')) return []
     const payload = JSON.parse(String(init?.body))
-    const content = payload.text?.content ?? payload.markdown?.text ?? JSON.parse(payload.msgParam).content
+    const content = payload.text?.content ?? payload.markdown?.text ?? payload.cardData?.cardParamMap?.msgContent ?? JSON.parse(payload.msgParam).content
     return typeof content === 'string' && content.includes('进展跟进\n\n') ? [{ content, mentions: payload.at?.atUserIds ?? payload.atUserIds, url: String(url) }] : []
   })
   const advance = async (time: string) => { await vi.advanceTimersByTimeAsync(clock(time).getTime() - Date.now()); await runtime.idle() }
@@ -108,8 +113,8 @@ async function pilot(start: string, configure = true, proactiveMention: DingTalk
   return { h, runtime, projects, id, change, task, upstream, owner, review, propose, say, send, advance, detail, events, progressPath, assertions, ack, http }
 }
 
-it('follows up through the Mock DingTalk callback, records the quoted reply and stays quiet at the next scheduled scan', async () => {
-  const { runtime, h, id, task, upstream, review, owner, propose, say, send, advance, detail, events, assertions, ack } = await pilot('14:00')
+it.each(['group-api', 'card'] as const)('follows up through Mock DingTalk (%s), records the quoted reply and stays quiet at the next scan', async mode => {
+  const { runtime, h, id, task, upstream, review, owner, propose, say, send, advance, detail, events, assertions, ack } = await pilot('14:00', true, mode)
   const focus = '看看试玩链接就绪前还有什么能先准备'
   propose.mockImplementation(async prompt => {
     const context = data(prompt)
@@ -136,7 +141,7 @@ it('follows up through the Mock DingTalk callback, records the quoted reply and 
   await say('ping', 'C 那边麻烦帮我问一声。')
   await runtime.idle()
   expect(events('tracking.ping.requested')).toHaveLength(1)
-  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.stringContaining('/robot/groupMessages/send') }])
+  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.stringContaining(mode === 'card' ? '/robot/send?' : '/robot/groupMessages/send') }])
   const quote = send()[0]!.content
   expect(quote).toContain(task.id.slice(0, 8))
   await say('reply', ready, 'carol', group, quote)
@@ -150,13 +155,62 @@ it('follows up through the Mock DingTalk callback, records the quoted reply and 
   expect(history.body).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
     origin: { projectId: id, eventId: events('tracking.ping.requested')[0]!.id, taskId: task.id } })]) })
   expect(history.body).toMatchObject({ entries: expect.arrayContaining([expect.objectContaining({ delivery: expect.objectContaining({
-    status: 'sent', mentionStatus: 'requested', transport: 'application-group-api',
+    status: 'sent', mentionStatus: 'requested', transport: mode === 'card' ? 'session-webhook' : 'application-group-api',
   }) })]) })
   await advance('16:00')
   expect(events('tracking.check.resolved').map(event => event.data)).toMatchObject([{ state: 'quiet' }, { state: 'queued' }])
   expect(events('progress.recorded')).toHaveLength(1)
   expect(send()).toHaveLength(1)
   assertions()
+})
+
+it('addresses the people involved in a group reply, once, including a factual progress confirmation', async () => {
+  const { task, owner, propose, say, http, runtime, detail } = await pilot('14:00', false, 'card')
+  const audience = (memberIds: string[], mode = 'participants') => ({ mode, memberIds })
+  const bodies = () => http.mock.calls.filter(([url]) => String(url).includes('/robot/send?'))
+    .map(([, init]) => JSON.parse(String(init?.body)))
+  const alice = owner('甲'), carol = owner('丙')
+  http.mockClear()
+  propose.mockResolvedValueOnce(tool('progress.record', { taskId: task.id, summary: '甲已确认准备工作汇报。' }))
+    .mockResolvedValueOnce({ ...done('甲已确认汇报，任务仍待试玩。'), audience: audience([]) })
+  await say('report-confirmed', '登记一下，这份汇报通过了。')
+  await say('report-confirmed', '登记一下，这份汇报通过了。')
+  await runtime.idle()
+  expect(detail().tasks[1]?.progress).toHaveLength(1)
+  expect(bodies().filter(body => body.at)).toEqual([{ msgtype: 'text', text: { content: '@alice 甲已确认汇报，任务仍待试玩。' },
+    at: { atUserIds: ['alice'], isAtAll: false } }])
+
+  http.mockClear()
+  propose.mockImplementationOnce(async (_prompt, ...args: unknown[]) => {
+    expect(args[0]).toMatchObject({ required: expect.arrayContaining(['audience']) })
+    return { ...done('甲确认结果，丙完成试玩。'), audience: audience([alice, carol, alice]) }
+  })
+  await say('participants', '说明这次是谁确认、谁试玩。')
+  await runtime.idle()
+  expect(bodies().filter(body => body.at)).toEqual([{ msgtype: 'text', text: { content: '@alice @carol 甲确认结果，丙完成试玩。' },
+    at: { atUserIds: ['alice', 'carol'], isAtAll: false } }])
+
+  http.mockClear()
+  propose.mockResolvedValueOnce(tool('task.update', { taskId: task.id, changes: { ownerId: alice } }))
+    .mockResolvedValueOnce({ ...done('试玩改由甲负责。'), audience: audience([]) })
+  await say('assign', '这项试玩现在交给甲。', 'carol')
+  await runtime.idle()
+  expect(bodies().filter(body => body.at).map(body => body.at.atUserIds)).toEqual([['alice']])
+
+  http.mockClear()
+  propose.mockResolvedValueOnce(tool('progress.record', { taskId: task.id, summary: '更新准备进度。' }))
+    .mockResolvedValueOnce({ ...done('已保存进展。'), audience: audience([alice], 'silent') })
+  await say('quiet-progress', '只记录，不要提醒人。')
+  await runtime.idle()
+  expect(detail().tasks[1]?.progress).toHaveLength(2)
+  expect(bodies().filter(body => body.at)).toEqual([])
+
+  http.mockClear()
+  propose.mockResolvedValueOnce(tool('progress.record', { taskId: task.id, summary: '更新确认结果。' }))
+    .mockResolvedValueOnce({ ...done('已记录，请核对最新结果。'), audience: audience([carol], 'only') })
+  await say('only-carol', '登记我的进展，只通知丙。')
+  await runtime.idle()
+  expect(bodies().filter(body => body.at).map(body => body.at.atUserIds)).toEqual([['carol']])
 })
 
 it('uses a configurable project clock with zero inbound messages and reads subsequent web progress without dispatching', async () => {
@@ -221,6 +275,17 @@ it('revalidates author and project scope and stores corrections on an unassigned
   assertions()
 })
 
+it('sends one tracking notice mentioning everyone involved, including an upstream contributor', async () => {
+  const { h, runtime, id, task, upstream, owner, propose, send, events } = await pilot('14:00', false)
+  const alice = owner('甲'), carol = owner('丙')
+  propose.mockResolvedValueOnce(suggest(task.id, [carol, alice, carol], `task:${task.id}`, `task:${upstream.id}`))
+  const follow = () => h.api('POST', `projects/${id}/tasks/${task.id}/tracking`, { messageId: 'joint-follow-up', focus: '核对两人共同准备的试玩条件' })
+  await follow(); await follow(); await runtime.idle()
+  expect(send().map(item => item.mentions)).toEqual([['carol', 'alice']])
+  expect(events('tracking.check.resolved')).toHaveLength(1)
+  expect(events('tracking.check.resolved')[0]?.data).toMatchObject({ state: 'queued' })
+})
+
 it('can follow the missing upstream delivery when the downstream preparation is already complete', async () => {
   const { h, task, upstream, review, owner, propose, send, advance, progressPath, events, assertions } = await pilot('09:50')
   await h.api('POST', progressPath, { messageId: 'prepared', summary: ready })
@@ -228,7 +293,7 @@ it('can follow the missing upstream delivery when the downstream preparation is 
     const context = data(prompt)
     expect(prompt).toContain('跑用例还缺试玩链接')
     expect(context.candidates[1]).toMatchObject({ taskId: task.id, reachable: true })
-    return { suggestions: [{ taskId: upstream.id, recipientId: owner('甲'), question: '试玩链接可以发给试用负责人了吗？',
+    return { suggestions: [{ taskId: upstream.id, recipientIds: [owner('甲')], question: '试玩链接可以发给试用负责人了吗？',
       reason: '试玩准备齐全，仍等上游的可运行版本。', evidenceRefs: [`review:${review.id}`] }] }
   })
   await advance('10:00')
@@ -237,7 +302,7 @@ it('can follow the missing upstream delivery when the downstream preparation is 
   assertions()
 })
 
-it('checks the current blocker with the member named by the Worker and rejects the future reviewer', async () => {
+it('includes everyone involved in one blocker notice and rejects replacing the addressee with a future reviewer', async () => {
   const { h, runtime, id, change, detail, owner, propose, send, events, advance } = await pilot('09:50')
   const settings = runtime.store.settings()
   runtime.store.saveSettings({ ...settings, policy: { ...settings.policy,
@@ -259,13 +324,14 @@ it('checks the current blocker with the member named by the Worker and rejects t
 
   propose.mockImplementationOnce(async prompt => {
     const candidate = data(prompt).candidates.find((item: { taskId: string }) => item.taskId === task.id)
-    expect(candidate).toMatchObject({ questionRef: ref, recipients: [{ id: owner('丙'), name: '丙' }],
+    expect(candidate).toMatchObject({ questionRef: ref, questionMembers: [{ id: owner('丙'), name: '丙' }],
       evidence: { [ref]: { question: '请丙在真机上检查触屏并回传截图。' },
         [`task:${task.id}`]: { deliveryReview: { status: 'not-requested', reviewerId: null } } } })
-    return suggest(task.id, owner('丙'), ref)
+    return { suggestions: [{ taskId: task.id, recipientIds: [owner('丙'), owner('甲')], evidenceRefs: [ref, `task:${task.id}`],
+      reason: '丙提供实测情况，甲负责候选版本。', question: '丙的真机反馈有更新吗？请甲一起核对版本。' }] }
   })
   await advance('10:00')
-  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.any(String) }])
+  expect(send()).toEqual([{ mentions: ['carol', 'alice'], content: expect.stringContaining('请甲一起核对版本'), url: expect.any(String) }])
   expect(detail().tasks.find(item => item.id === task.id)).toMatchObject({ status: 'in-progress', ownerId: owner('甲') })
 })
 
@@ -305,15 +371,23 @@ it('rejects hallucinated references and drops a stale reminder that was waiting 
   assertions()
 })
 
-it('reports unavailable @ for an expired session without proactive delivery instead of posting a group message', async () => {
-  const { h, id, task, owner, propose, advance, send } = await pilot('09:55', true, 'card')
+it('sends one scheduled native group mention to the task owner with an expired session and no custom template', async () => {
+  const { h, id, task, owner, propose, advance, http, runtime, events } = await pilot('09:55', true, 'card')
+  http.mockClear() // The fixture already submitted a different task for review.
   propose.mockResolvedValueOnce(suggest(task.id, owner('丙'), `task:${task.id}`))
   await advance('10:00')
-  expect(send()).toEqual([])
+  runtime.projectTracking.recover(); await runtime.idle()
+  const sent = http.mock.calls.filter(([url]) => String(url).endsWith('/card/instances/createAndDeliver'))
+  expect(sent).toHaveLength(1)
+  const body = JSON.parse(String(sent[0]![1]?.body))
+  expect(body).toMatchObject({ openSpaceId: `dtv1.card//IM_GROUP.${group}`, userIdType: 1, imGroupOpenDeliverModel: { robotCode: 'fixture-robot' } })
+  expect(body.imGroupOpenDeliverModel.atUserIds).toEqual({ carol: '丙' })
+  expect(body.cardData.cardParamMap.msgContent).toContain(question)
   const history = (await h.api('GET', `projects/${id}/history`)).body
-  expect(history).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'dropped',
-    mentionStatus: 'unavailable', mentionReason: 'transportUnavailable', dropped: expect.objectContaining({ reason: 'mentionUnavailable' }),
-    origin: expect.objectContaining({ taskId: task.id }) })]) })
+  expect(history).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
+    transport: 'group-mention-card', mentionStatus: 'requested', origin: expect.objectContaining({ taskId: task.id }) })]) })
+  const { receiptId } = events('tracking.check.resolved')[0]!.data as { receiptId: string }
+  expect(runtime.store.receipts.get(receiptId)?.providerReceiptId).toBe('group-card-receipt')
 })
 
 it('recovers an offline schedule once from the same SQLite state and keeps its original cadence', async () => {
@@ -327,9 +401,9 @@ it('recovers an offline schedule once from the same SQLite state and keeps its o
       const effects = new Effects(store, new HealthBoard(), () => now)
       const events = new ProjectEvents(store, effects)
       const propose = vi.fn(async () => ({ suggestions: [] }))
-      const tracking = new ProjectTracking({ store, effects, events, channels: { forNotice: () => undefined, target: () => undefined },
+      const tracking = new ProjectTracking({ store, effects, events, channels: { forNotice: () => undefined, target: () => undefined, audience: (_project, channel) => ({ channel, mentions: [], errors: [] }) },
         lifetime: lifetime.signal, now: () => now,
-        planner: () => ({ name: 'test', propose }), recipient: () => undefined, channelAllowed: () => false,
+        planner: () => ({ name: 'test', propose }), channelAllowed: () => false,
         notify: () => { throw new Error('No external transport in recovery test') }, runnable: () => true })
       close = async () => { lifetime.abort(); await effects.drain(); store.close() }
       tracking.recover(); events.recover(); effects.start()
@@ -387,7 +461,7 @@ it('only reminds members who have yet to report the current workday, then summar
   propose.mockImplementation(async prompt => {
     const context = data(prompt)
     if (context.candidates) {
-      expect(context.candidates.flatMap((item: { recipients: { id: string }[] }) => item.recipients))
+      expect(context.members)
         .not.toContainEqual(expect.objectContaining({ id: owner('丙') }))
       expect(prompt).toContain('移动版试玩链接已更新')
       return { suggestions: [] }

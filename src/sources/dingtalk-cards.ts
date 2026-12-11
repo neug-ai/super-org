@@ -219,10 +219,44 @@ export function bindDingTalkReply(context: SourceContext, message: OutboundMessa
 }
 /** Carries the response status so targeted delivery can distinguish rejection from an uncertain send. */
 export class DingTalkDeliveryError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly providerCode?: string) {
     super(`DingTalk rejected the delivery request (HTTP ${status})`)
   }
   get rejected(): boolean { return this.status >= 400 && this.status < 500 && this.status !== 408 && this.status !== 409 }
+}
+
+const createAndDeliver = 'https://api.dingtalk.com/v1.0/card/instances/createAndDeliver'
+// Public AI card template from the DingTalk channel SDK. Project reply templates are independent.
+export const groupMentionTemplate = '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema'
+
+/** Send a completed card with the mention on the IM group delivery model. */
+export async function sendGroupMentionCard(http: typeof fetch, token: string, messageId: string,
+  target: { conversationId: string; robotCode: string; recipients: { userId: string; name: string }[] }, content: { title: string; text: string }) {
+  const outTrackId = key('dingtalk-mention-notice', messageId)
+  const response = await http(createAndDeliver, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': token },
+    body: JSON.stringify({ cardTemplateId: groupMentionTemplate, outTrackId, userIdType: 1,
+      openSpaceId: `dtv1.card//IM_GROUP.${target.conversationId}`,
+      imGroupOpenSpaceModel: { supportForward: false, lastMessageI18n: { zh_CN: content.title } },
+      imGroupOpenDeliverModel: { robotCode: target.robotCode, atUserIds: Object.fromEntries(target.recipients.map(item => [item.userId, item.name])) },
+      cardData: { cardParamMap: { flowStatus: '3', msgContent: content.text, staticMsgContent: '',
+        sys_full_json_obj: JSON.stringify({ order: ['msgContent'] }), config: JSON.stringify({ autoLayout: true }) } },
+    }),
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => null) as { code?: unknown } | null
+    const code = typeof error?.code === 'string' && /^[a-zA-Z][a-zA-Z0-9_.-]{0,79}$/.test(error.code) ? error.code : undefined
+    throw new DingTalkDeliveryError(response.status, code)
+  }
+  const payload = await response.json() as { success?: boolean; result?: {
+    outTrackId?: string; deliverResults?: { spaceType?: string; spaceId?: string; success?: boolean; carrierId?: string }[]
+  } }
+  const group = payload.result?.deliverResults?.find(item => item.spaceType === 'IM_GROUP' && item.spaceId === target.conversationId)
+  if (group?.success === false) throw new DingTalkDeliveryError(400)
+  if (payload.success !== true || payload.result?.outTrackId !== outTrackId || group?.success !== true || !group.carrierId?.trim())
+    throw new Error('DingTalk returned no matching group card delivery receipt')
+  return group.carrierId
 }
 
 /** Creates AI receipts/feedback cards whose summary carries the task reference for native quoted replies. */
@@ -232,45 +266,24 @@ export class DingTalkCards {
     private readonly robotCode?: string, private readonly robotName = 'Super agent') {}
 
   private async writeCard(body: object, update = false) {
-    const response = await this.http(`https://api.dingtalk.com/v1.0/card/instances${update ? '' : '/createAndDeliver'}`, {
+    const response = await this.http(update ? 'https://api.dingtalk.com/v1.0/card/instances' : createAndDeliver, {
       method: update ? 'PUT' : 'POST', signal: AbortSignal.timeout(15000),
       headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': await this.token() },
       body: JSON.stringify(body),
     })
     if (!response.ok) throw new DingTalkDeliveryError(response.status)
-    const payload = await response.json() as { code?: string; success?: boolean; result?: { outTrackId?: string;
-      deliverResults?: { spaceId?: string; spaceType?: string; success?: boolean; carrierId?: string }[] } }
+    const payload = await response.json() as { code?: string; success?: boolean }
     if (payload.success === false && !payload.code?.includes('duplicate')) throw new DingTalkDeliveryError(400)
     if (payload.code) throw new Error('DingTalk card delivery returned an unexpected result')
-    return payload
   }
 
-  private createGroupCard(body: object, cardTemplateId: string, conversationId: string, robotCode?: string,
-    atUserIds?: Record<string, string>) {
+  private createGroupCard(body: object, cardTemplateId: string, conversationId: string, robotCode?: string) {
     return this.writeCard({
       ...body, cardTemplateId, userIdType: 1,
       openSpaceId: `dtv1.card//IM_GROUP.${conversationId}`,
       imGroupOpenSpaceModel: { supportForward: false },
-      imGroupOpenDeliverModel: { robotCode, atUserIds },
+      imGroupOpenDeliverModel: { robotCode },
     })
-  }
-
-  /** Proactive notices have no inbound message to bind to a reply card. */
-  async sendMentionNotice(messageId: string, target: { conversationId: string; robotCode: string; userId: string; name: string },
-    content: { title: string; text: string }): Promise<string | undefined> {
-    const outTrackId = key('dingtalk-mention-notice', messageId)
-    const payload = await this.createGroupCard({
-      outTrackId,
-      cardData: { cardParamMap: { title: content.title, markdown: content.text, status: '完成', flowStatus: '3', replyHint: '' } },
-    }, this.templateId, target.conversationId, target.robotCode, { [target.userId]: target.name })
-    // The request names one delivery space. HTTP success alone does not confirm group delivery.
-    const results = payload.result?.deliverResults
-    if (!payload.success || (payload.result?.outTrackId && payload.result.outTrackId !== outTrackId) || results?.length !== 1 ||
-      results[0]?.spaceId !== target.conversationId || (results[0].spaceType && results[0].spaceType !== 'IM_GROUP'))
-      throw new Error('DingTalk returned no matching group delivery result')
-    if (results[0].success === false) throw new DingTalkDeliveryError(400)
-    if (results[0].success !== true) throw new Error('DingTalk returned an incomplete group delivery result')
-    return results[0].carrierId || outTrackId
   }
 
   /** Called in the same transaction as intake; no model call or remote API delays the receive ACK. */
