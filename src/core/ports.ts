@@ -74,6 +74,8 @@ export interface MessagePresentation {
 }
 export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string
   correlation?: string
+  /** Validated project participants for a single native group message. */
+  mentions?: { memberId: string; userId: string; name: string }[]
   origin?: { projectId: string; taskId?: string; eventId?: string; runId?: string }
   format?: 'text' | 'markdown'; title?: string; presentation?: MessagePresentation }
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */

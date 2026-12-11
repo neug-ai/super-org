@@ -887,12 +887,12 @@ it('reads native, captioned and quoted DingTalk images through the shared attach
     await post('rich-image', caption)
     const mentioned = send.mock.calls.map(([message]) => message).filter(message => message.channel.address.mentionUserId)
     expect(mentioned).toMatchObject([{ text: rich?.reply, channel: { address: {
-      conversationId: 'test-group', mentionUserId: 'assignee', mentionUserName: '李顺阳', projectRecipientId: assignee.id,
-    } } }])
+      conversationId: 'test-group', mentionUserId: 'member', projectRecipientId: member.id,
+    } }, mentions: [{ memberId: member.id }, { memberId: assignee.id }] }])
     expect(mentioned[0]?.channel.address.triggerId).toBeTruthy()
     const nativePayloads = sendToDingTalk.mock.calls.map(([request]) => JSON.parse(String(request?.body))).filter(payload => payload.at)
-    expect(nativePayloads).toMatchObject([{ msgtype: 'text', text: { content: expect.stringContaining('@assignee 请核对截图里的测试画面。') },
-      at: { atUserIds: ['assignee'] } }])
+    expect(nativePayloads).toMatchObject([{ msgtype: 'text', text: { content: expect.stringContaining('@member @assignee 请核对截图里的测试画面。') },
+      at: { atUserIds: ['member', 'assignee'] } }])
     expect(projects.detail(id).tasks.at(-1)?.progress).toHaveLength(1)
 
     const quote = (msgId: string, content?: unknown) => ({ msgtype: 'text',
@@ -930,7 +930,7 @@ it('reads native, captioned and quoted DingTalk images through the shared attach
     const withoutBinding = await post('unbound-mention', { msgtype: 'text', text: { content: '我已核对部分画面，请记录并通知其他企业成员。' } })
     expect(withoutBinding?.reply).toContain('尚未绑定')
     expect(projects.detail(id).tasks.at(-1)?.progress).toHaveLength(2)
-    expect(send.mock.calls.find(([message]) => message.text === withoutBinding?.reply)?.[0].channel.address).not.toHaveProperty('mentionUserId')
+    expect(send.mock.calls.find(([message]) => message.text === withoutBinding?.reply)?.[0].mentions).toMatchObject([{ memberId: member.id }])
   } finally { callback.mockRestore(); ack.mockRestore() }
 })
 

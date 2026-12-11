@@ -4,6 +4,7 @@ import type { ProjectConversationSource, SourceKind } from '../sources/kind.ts'
 import type { SourceHost } from '../sources/host.ts'
 import type { ProjectMessage } from '../sources/project-message.ts'
 import type { AttachmentReader } from './project-attachments.ts'
+import { isProjectAgent } from './project-member.ts'
 import { ProjectError, type Member, type Project } from './projects.ts'
 import type { Store } from './store.ts'
 
@@ -79,9 +80,28 @@ export class ProjectChannels {
     if (!member) throw new ProjectError(404, '请提供当前项目中可识别的成员。')
     const target = this.target(project, member, channel.source)
     if (!target) throw new ProjectError(409, `「${member.name}」尚未绑定当前平台的可用账号，无法原生 @。`)
-    if (target.source === 'dingtalk' && channel.address.triggerId)
-      return { ...target, address: { ...target.address, triggerId: channel.address.triggerId } }
-    return target
+    return { ...channel, address: { ...channel.address, ...target.address } }
+  }
+
+  /** Resolve only current human members of this project in the originating conversation. */
+  audience(projectId: string, channel: ChannelRef, memberIds: readonly string[]) {
+    const mentions: NonNullable<OutboundMessage['mentions']> = []
+    const errors = new Set<string>()
+    let first: ChannelRef | undefined
+    for (const memberId of new Set(memberIds)) {
+      const member = this.store.get(KV.projects.member(memberId))
+      if (isProjectAgent(member)) continue
+      try {
+        const resolved = this.mention(projectId, channel, memberId)
+        const userId = resolved.address.mentionUserId!
+        first ??= resolved
+        if (!mentions.some(item => item.userId === userId)) mentions.push({ memberId, userId, name: member!.name })
+      } catch (error) {
+        if (!(error instanceof ProjectError)) throw error
+        errors.add(error.message)
+      }
+    }
+    return { channel: first ?? channel, mentions, errors: [...errors] }
   }
 
   forNotice(project: Project, recipient?: Member, preferred?: string): ChannelRef | undefined {
@@ -97,6 +117,10 @@ export class ProjectChannels {
     if (!memberId && !address.projectNotice || !message.origin?.projectId) return false
     const project = this.store.get(KV.projects.project(message.origin.projectId))
     if (!project || project.status === 'archived' || !this.matches(project, message.channel)) return true
+    if (message.mentions?.length) return message.mentions.some(item => {
+      const member = project.memberIds.includes(item.memberId) && this.store.get(KV.projects.member(item.memberId))
+      return !member || this.target(project, member, message.channel.source, true)?.address.mentionUserId !== item.userId
+    })
     if (!memberId) return false
     const member = project.memberIds.includes(memberId) && this.store.get(KV.projects.member(memberId))
     if (address.mentionPolicy === 'prefer' && !address.mentionUserId) return !member

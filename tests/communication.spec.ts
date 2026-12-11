@@ -147,7 +147,7 @@ it('exposes real capability facts without inventing a documentation lookup or ch
   const { h, context } = await pilot()
   const value = h.runtime.projectTools!.execute('runtime.inspect', {}, context('inspect')).data as { documentationLookup: boolean; communication: { channels: { source: string; transports: string[] }[] } }
   expect(value.documentationLookup).toBe(false)
-  expect(value.communication.channels.find(channel => channel.source === 'dingtalk')?.transports).toEqual(['session-webhook (text/markdown)', 'application-group-api (sampleText/sampleMarkdown)', 'standard-card (native recipient list)', 'ai-card (template replies)'])
+  expect(value.communication.channels.find(channel => channel.source === 'dingtalk')?.transports).toEqual(['session-webhook (text/markdown)', 'application-group-api (sampleText/sampleMarkdown)', 'group-mention-card (native group delivery)', 'ai-card (template replies)'])
 })
 it('reloads the saved conversation preference after a full runtime restart without recreating a project', async () => {
   const { h, update, channel } = await pilot()

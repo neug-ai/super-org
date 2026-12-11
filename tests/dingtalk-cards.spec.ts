@@ -123,7 +123,23 @@ it('uses native text for an immediate reply, including when the reply was format
   const [url, options] = request.mock.calls[1]!
   expect(String(url)).toBe(route.webhook)
   expect(JSON.parse(String(options?.body))).toEqual({ msgtype: 'text', text: { content: '@reviewer 请更新任务进度' },
-    at: { atUserIds: ['reviewer'] } })
+    at: { atUserIds: ['reviewer'], isAtAll: false } })
+})
+
+it('uses a valid group session for a proactive mention in card mode', async () => {
+  const route = dingTalkTrigger(raw, context)!.route
+  context.state.set(dingTalkRoute(route.conversationId), { ...route, expires: Date.now() + 60_000 })
+  const request = vi.fn(async (url: string | URL, _options?: RequestInit) => Response.json(
+    String(url).endsWith('/accessToken') ? token : { errcode: 0 },
+  ))
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch,
+    undefined, undefined, undefined, 'card')
+  await expect(bot.send(mentionNotice())).resolves.toMatchObject({ mentionStatus: 'requested', transport: 'session-webhook' })
+  const [url, options] = request.mock.calls[1]!
+  expect(String(url)).toBe(route.webhook)
+  expect(JSON.parse(String(options?.body))).toEqual({ msgtype: 'text', text: { content: '@reviewer 请更新任务进度' },
+    at: { atUserIds: ['reviewer'], isAtAll: false } })
+  expect(request).toHaveBeenCalledTimes(2)
 })
 
 it('switches to proactive @ when DingTalk explicitly rejects a stale session URL', async () => {
@@ -159,26 +175,30 @@ it('blocks required mentions with no capable transport and names the recipient i
 })
 
 it.each([
-  { response: { processQueryKey: 'card-1' }, status: 200, outcome: 'requested' },
+  { response: { spaceId: 'group', success: true, carrierId: 'card-1' }, status: 200, outcome: 'requested' },
+  { response: { spaceId: 'other-group', success: true, carrierId: 'card-1' }, status: 200, outcome: 'unknown' },
+  { response: { spaceId: 'group', success: false }, status: 200, outcome: 'unavailable' },
   { response: { code: 'invalid.user' }, status: 400, outcome: 'unavailable' },
   { response: {}, status: 200, outcome: 'unknown' },
-  { response: { success: true, result: { deliverResults: [{ spaceId: 'group', success: true }] } }, status: 200, outcome: 'unknown' },
-])('uses the built-in card recipient list and checks its own API receipt ($outcome)', async ({ response, status, outcome }) => {
-  const request = vi.fn(async (url: string, _init?: RequestInit) => url.endsWith('/accessToken')
-    ? Response.json(token) : Response.json(response, { status }))
-  // A published template may coexist with the built-in notification card.
+  { response: { spaceId: 'group', success: true }, status: 200, outcome: 'unknown' },
+])('mentions a member in the IM group delivery model and checks the matching receipt ($outcome)', async ({ response, status, outcome }) => {
+  const request = vi.fn(async (url: string, init?: RequestInit) => url.endsWith('/accessToken')
+    ? Response.json(token) : Response.json('spaceId' in response ? { success: true, result: {
+      outTrackId: JSON.parse(String(init?.body)).outTrackId, deliverResults: [{ spaceType: 'IM_GROUP', ...response }],
+    } } : response, { status }))
+  // A published reply template can coexist with the public notification card.
   const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'template.schema')
   const notice = mentionNotice()
   const result = await bot.send(notice)
-  expect(result).toMatchObject({ mentionStatus: outcome, transport: 'standard-card' })
+  expect(result).toMatchObject({ mentionStatus: outcome, transport: 'group-mention-card' })
   expect(result).not.toHaveProperty('nativeMention')
   const [url, init] = request.mock.calls[1]!
-  expect(url).toBe('https://api.dingtalk.com/v1.0/im/v1.0/robot/interactiveCards/send')
+  expect(url).toBe('https://api.dingtalk.com/v1.0/card/instances/createAndDeliver')
   const body = JSON.parse(String(init?.body))
-  expect(body).toMatchObject({ cardTemplateId: 'StandardCard', cardBizId: expect.any(String), openConversationId: 'group',
-    robotCode: 'client', sendOptions: { atAll: false } })
-  expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'reviewer', nickName: 'Reviewer' }])
-  expect(JSON.parse(body.cardData).contents).toEqual([{ type: 'markdown', id: 'notice', text: '请 Reviewer 查看\n\n请更新任务进度' }])
+  expect(body).toMatchObject({ cardTemplateId: '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema', outTrackId: expect.any(String),
+    openSpaceId: 'dtv1.card//IM_GROUP.group', userIdType: 1, imGroupOpenDeliverModel: { robotCode: 'client' },
+    cardData: { cardParamMap: { flowStatus: '3', msgContent: '请更新任务进度' } } })
+  expect(body.imGroupOpenDeliverModel.atUserIds).toEqual({ reviewer: 'Reviewer' })
   if (outcome === 'requested') expect(result).toMatchObject({ providerReceiptId: 'card-1' })
   else expect(result).toHaveProperty('notDelivered')
   await bot.send(notice)
