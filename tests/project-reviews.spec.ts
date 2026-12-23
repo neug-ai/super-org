@@ -9,6 +9,7 @@ import { ProjectChange, ProjectInput, Projects, TaskInput } from '../src/app/pro
 import { reviewAccepted, reviewFeedback, reviewRejected, reviewRequested, type ReviewContext } from '../src/app/project-reviews.ts'
 import { dingTalkKind, dingTalkRoute } from '../src/sources/dingtalk.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
+import { deferred, waitUntil } from './fixtures/async.ts'
 let host: Host | undefined
 afterEach(async () => { await host?.stop(); host = undefined })
 async function pilot(group: string | null = 'group') {
@@ -55,6 +56,65 @@ it('captures manual evidence and requirements once, notifies the owner to coordi
   expect(readTask()).toMatchObject({ status: 'done', completedAt: expect.any(String), reviews: [{ status: 'accepted', decision: { actorId: null, source: 'request', reason: 'Checked all evidence' } }] })
   expect(projects.detail(id).tickets).toEqual([])
   expect(h.runtime.projectEvents.list({ projectId: id })).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'review.accepted', status: 'applied' })]))
+})
+
+it.each(['accepted', 'rejected'] as const)('delivers the pending reminder before a fast board decision (%s)', async outcome => {
+  const { h, id, task, readTask, propose, send } = await pilot()
+  const summary = deferred<unknown>()
+  propose.mockImplementationOnce(() => summary.promise)
+  const path = `projects/${id}/tasks/${task.id}`
+  try {
+    expect((await h.api('POST', `${path}/deliveries`, { messageId: 'drag', summary: 'Ready for review' })).status).toBe(200)
+    await waitUntil(() => propose.mock.calls.length === 1)
+    const review = currentReview(readTask())!
+    expect((await h.api('POST', `${path}/reviews/${review.id}`, { messageId: 'quick-decision', outcome, reason: 'Checked' })).status).toBe(200)
+    await waitUntil(() => readTask().status === (outcome === 'accepted' ? 'done' : 'in-progress'))
+    await h.runtime.sendReplies()
+    expect(send).not.toHaveBeenCalled()
+  } finally { summary.resolve({ summary: 'Delayed review summary' }) }
+  await h.runtime.idle()
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(send).toHaveBeenNthCalledWith(1, expect.objectContaining({ text: expect.stringContaining('待验证') }))
+  expect(send).toHaveBeenNthCalledWith(2, expect.objectContaining({ text: expect.stringContaining(outcome === 'accepted' ? '验收通过' : '已退回') }))
+})
+
+it('keeps a rejected review and its resubmission behind the original reminder during retry', async () => {
+  const { h, submit, decide, send } = await pilot()
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  try {
+    send.mockRejectedValueOnce(new Error('temporary transport failure'))
+    const first = await submit()
+    const pending = h.runtime.store.receipts.waiting().find(item => item.text.includes(reviewReference(first)))!
+    expect(pending.status).toBe('pending')
+    expect((await decide(first.id, 'rejected')).status).toBe(200)
+    const second = await submit('revised')
+    expect(second.id).not.toBe(first.id)
+    expect(send).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(5_010)
+    await h.runtime.pump()
+    await h.runtime.idle()
+    expect(h.runtime.outbox.status(pending.id)).toBe('sent')
+    expect(send).toHaveBeenCalledTimes(4)
+    expect(send).toHaveBeenNthCalledWith(2, expect.objectContaining({ id: pending.id }))
+    expect(send).toHaveBeenNthCalledWith(3, expect.objectContaining({ text: expect.stringContaining('已退回') }))
+    expect(send).toHaveBeenNthCalledWith(4, expect.objectContaining({ text: expect.stringContaining(reviewReference(second)) }))
+  } finally { vi.useRealTimers() }
+})
+
+it('still sends a delayed reminder if the review only received feedback', async () => {
+  const { h, id, task, readTask, propose, send } = await pilot()
+  const summary = deferred<unknown>()
+  propose.mockImplementationOnce(() => summary.promise)
+  const path = `projects/${id}/tasks/${task.id}`
+  try {
+    await h.api('POST', `${path}/deliveries`, { messageId: 'drag', summary: 'Review this work' })
+    await waitUntil(() => propose.mock.calls.length === 1)
+    const review = currentReview(readTask())!
+    await h.api('POST', `${path}/reviews/${review.id}`, { messageId: 'check', outcome: 'feedback', reason: 'Still checking' })
+    await waitUntil(() => currentReview(readTask())?.feedback?.length === 1)
+  } finally { summary.resolve({ summary: 'Review this work' }) }
+  await h.runtime.idle()
+  expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: expect.stringContaining(reviewReference(currentReview(readTask())!)) }))
 })
 
 it('records a network review under the authenticated human member and only for the current delivery', async () => {

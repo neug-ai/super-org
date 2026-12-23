@@ -1153,6 +1153,36 @@ it('shows a failed reply as a problem with its attempts, an error of the reply e
     .toEqual([[], expect.objectContaining({ state: 'ready', detail: 'Nothing waiting' }), false])
 })
 
+it('preserves notification order across restart and does not let a later result pass a repeatedly failing head', async () => {
+  const channel = feishuChannel(CHAT, 'om_1')
+  await runtime.settings.pause(true, 'panel')
+  for (const id of ['waiting', 'finished']) runtime.outbox.send({ id, channel, text: id, kind: 'notice' })
+  expect(runtime.effects.pending('reply', 'finished')).toBe(false)
+  const next = await restart()
+  next.sources.register(feishuKind)
+  await next.ready
+  const attempts: string[] = []
+  vi.spyOn(next.sources, 'send').mockImplementation(async message => {
+    attempts.push(message.id)
+    if (attempts.length <= 3) throw new Error('temporary send failure')
+    return 'sent'
+  })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await next.settings.pause(false, 'panel')
+    for (const wait of [0, 5001, 10001]) {
+      vi.setSystemTime(Date.now() + wait)
+      await next.sendReplies()
+    }
+    expect(attempts).toEqual(['waiting', 'waiting', 'waiting'])
+    expect(next.outbox.status('finished')).toBe('pending')
+    vi.setSystemTime(Date.now() + 20001)
+    await next.sendReplies()
+    expect(attempts).toEqual(['waiting', 'waiting', 'waiting', 'waiting', 'finished'])
+    expect(next.outbox.status('finished')).toBe('sent')
+  } finally { vi.useRealTimers() }
+})
+
 describe('the order of a Ticket\'s messages to one conversation', () => {
   const sent: string[] = []
   const refused = new Set<string>()
@@ -1247,8 +1277,9 @@ it('rereads a Source\'s display names on request, reports the new ones and keeps
 
 it('drops a message only when its conversation is gone or not listened to, newest drop first, and keeps it while its Source is off', async () => {
   const channel = feishu('7', 'x').channel!
-  // Messages of no Ticket keep no order, so none waits behind another.
-  const queue = (id: string, address: Record<string, string>) => { runtime.outbox.send({ id, channel: { ...channel, address }, text: '已合并。', kind: 'notice' }) }
+  const queue = (id: string, address: Record<string, string>) => {
+    runtime.outbox.send({ id, channel: { ...channel, thread: `feishu:${address.chatId}`, address }, text: '已合并。', kind: 'notice' })
+  }
   queue('gone-reply', channel.address)
   queue('failing-reply', { ...channel.address, messageId: 'om_8' })
   vi.mocked(Commands.prototype.lark).mockImplementation(async args => {
@@ -1268,10 +1299,13 @@ it('drops a message only when its conversation is gone or not listened to, newes
   queue('ignored-reply', { chatId: 'oc_elsewhere', messageId: 'om_10' })
   await runtime.sendReplies()
   expect([runtime.store.replyStatus('off-reply'), runtime.store.replyStatus('ignored-reply')]).toEqual(['pending', 'pending'])
-  // Once the Source is on again, the messages that waited go out or are dropped when they are tried again, after 5 seconds.
+  // An unrelated conversation can settle while the same chat waits for its earlier retry.
   runtime.store.saveSettings(settings)
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 5000 })
   try { await runtime.sendReplies() } finally { vi.useRealTimers() }
+  expect([runtime.store.replyStatus('off-reply'), runtime.store.replyStatus('ignored-reply')]).toEqual(['pending', 'dropped'])
+  runtime.outbox.withdraw('failing-reply')
+  await runtime.sendReplies()
   expect([runtime.store.replyStatus('off-reply'), runtime.store.replyStatus('ignored-reply')]).toEqual(['sent', 'dropped'])
   const dropped = ((await api('GET', 'sources')).body as unknown as { dropped: { id: string }[] }[]).flatMap(source => source.dropped)
   expect(dropped).toMatchObject([{ id: 'ignored-reply', dropped: { reason: 'channelIgnored' } }, { id: 'gone-reply', dropped: { reason: 'channelGone' } }])
