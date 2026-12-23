@@ -17,9 +17,7 @@ export interface TimelinePlace { at: string; id: string }
 /** Why a message was dropped: its conversation can never receive it (`channelGone`), or its Source no longer listens to it (`channelIgnored`). */
 export type DropReason = 'channelGone' | 'channelIgnored' | 'obsolete' | NonNullable<SourceDelivery['notDelivered']>
 /** Outbound message receipt tracked in the outbox from the moment it is queued (`pending`, `sent`, or `dropped`); delivery attempt counts live on its `reply` effect. */
-export interface Receipt extends OutboundMessage, Omit<SourceDelivery, 'notDelivered'> {
-  status: ReplyStatus; composing?: true; dropped?: { at: string; reason: DropReason }
-}
+export interface Receipt extends OutboundMessage, Omit<SourceDelivery, 'notDelivered'> { status: ReplyStatus; dropped?: { at: string; reason: DropReason } }
 /** A dropped outbound message receipt, with the timestamp and reason it was dropped. */
 export type Dropped = Receipt & { dropped: { at: string; reason: DropReason } }
 /** Saved settings snapshot with the policy version and ticket notifications it produced (`internal` saves have no origin). */
@@ -42,11 +40,9 @@ const SETS: Record<string, Record<string, string>> = {
     active: "INTEGER AS (CASE WHEN json_array_length(value, '$.pending') > 0 OR value -> '$.evaluating' IS NOT NULL THEN 1 END)",
     subscribed: "TEXT AS (CASE WHEN json_array_length(value, '$.subscriptions') > 0 THEN value ->> '$.ref.source' END)",
   },
-  // Worker replies keep their ticket order. Other messages share the destination conversation's FIFO.
+  // Composite key (ticketId + thread) used to preserve per-conversation reply order.
   outbox: { dropped: "TEXT AS (value ->> '$.dropped.at')", pending: `TEXT AS (CASE WHEN value ->> '$.status' = 'pending'
-    AND value ->> '$.ticketId' IS NOT NULL THEN (value ->> '$.ticketId') || ' ' || (value ->> '$.channel.thread') END)`,
-    conversation: `TEXT AS (CASE WHEN value ->> '$.status' = 'pending' AND value ->> '$.ticketId' IS NULL
-      THEN json_array(value ->> '$.channel.source', value ->> '$.channel.thread') END)` },
+    AND value ->> '$.ticketId' IS NOT NULL THEN (value ->> '$.ticketId') || ' ' || (value ->> '$.channel.thread') END)` },
 }
 export { SCHEMA_VERSION }
 /**
@@ -317,8 +313,6 @@ export class Store implements Repositories {
       nativeMessageId, projectId, channel.source, channel.thread)[0],
     /** Pending message receipts, oldest first. */
     waiting: (): Receipt[] => this.values("SELECT value FROM outbox WHERE value ->> '$.status' = 'pending' ORDER BY rowid"),
-    firstInConversation: (channel: ChannelRef): Receipt | undefined => this.values<Receipt>(
-      'SELECT value FROM outbox WHERE conversation = json_array(?, ?) ORDER BY rowid LIMIT 1', channel.source, channel.thread)[0],
     /** True if an earlier message for the same ticket and conversation is still pending with fewer than `failures` consecutive failed `reply` effect attempts. */
     behind: (id: string, failures: number): boolean => !!this.db.prepare(`SELECT 1 FROM outbox earlier
       JOIN outbox message ON message.id = ? LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
@@ -327,16 +321,9 @@ export class Store implements Repositories {
      * Records a new pending message receipt; an already-recorded message ID keeps its original receipt.
      * @returns Whether the message ID was newly recorded.
      */
-    add: (message: OutboundMessage, composing = false): boolean => {
-      const receipt: Receipt = { ...message, status: 'pending', ...(composing && { composing: true }) }
+    add: (message: OutboundMessage): boolean => {
+      const receipt: Receipt = { ...message, status: 'pending' }
       return Number(this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
-    },
-    /** Fill the reserved position without changing its rowid or admitting another destination. */
-    render: (message: OutboundMessage): void => {
-      const result = this.db.prepare(`UPDATE outbox SET value = ? WHERE id = ? AND value ->> '$.composing' = 1
-        AND value ->> '$.channel.source' = ? AND value ->> '$.channel.thread' = ?`)
-        .run(JSON.stringify({ ...message, status: 'pending' }), message.id, message.channel.source, message.channel.thread)
-      if (!result.changes) throw new Error('Composed message has no matching reservation')
     },
     /**
      * Marks a pending receipt as sent or dropped (with drop reason and timestamp), recreating the receipt if the message

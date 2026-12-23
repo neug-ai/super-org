@@ -108,10 +108,8 @@ export class Communication {
     this.host.store.atomic(() => {
       if (this.host.store.get(KV.communication.notice(message.id)) || this.host.store.replyStatus(message.id)) return
       this.host.store.set(KV.communication.notice(message.id), { status: 'pending', message })
-      if (this.host.planner() && message.presentation?.evidence) {
-        this.host.outbox.reserve(message)
-        this.host.effects.enqueue('message-compose', message.id, { id: message.id })
-      } else this.deliver(message.id, message.presentation!)
+      if (this.host.planner() && message.presentation?.evidence) this.host.effects.enqueue('message-compose', message.id, { id: message.id })
+      else this.deliver(message.id, message.presentation!)
     })
   }
 
@@ -176,6 +174,6 @@ export class Communication {
     const rendered = { ...message, format: preference.value.format, title: content.title, text: renderNotice(content, preference.value.format) }
     current.status = 'rendered'; current.message = rendered
     this.host.store.set(KV.communication.notice(id), current)
-    this.host.outbox.send(rendered, 'rendered')
+    this.host.outbox.send(rendered)
   }
 }

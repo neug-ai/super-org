@@ -117,50 +117,15 @@ it('retains essential facts and a detail entry if the summary provider is unavai
   expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('任务尚未完成交付') }))
   expect(send.mock.calls[0]![0].text).not.toContain('request:internal-id')
 })
-it('reserves a conversation position before composition and waits for the send receipt before advancing', async () => {
-  const { h, channel, notice, send, propose } = await pilot()
-  const summary = deferred<unknown>(), confirmation = deferred<void>()
-  propose.mockImplementationOnce(() => summary.promise)
-  send.mockImplementation(async message => { if (message.id === 'first') await confirmation.promise })
-  const next = { id: 'second', channel, kind: 'notice' as const, text: 'Completed' }
-  try {
-    h.runtime.communication.notify(notice('first'))
-    h.runtime.communication.notify(next)
-    h.runtime.communication.notify(next)
-    h.runtime.communication.notify({ ...next, id: 'elsewhere',
-      channel: { source: 'dingtalk', thread: 'dingtalk:other', address: { conversationId: 'other' } } })
-    await h.runtime.sendReplies()
-    expect(send.mock.calls.map(([message]) => message.id)).toEqual(['elsewhere'])
-    const first = h.runtime.store.receipts.get('first')
-    expect(first).toMatchObject({ status: 'pending', composing: true, text: '' })
-    expect(first).not.toHaveProperty('presentation')
-    summary.resolve({ summary: 'Earlier' })
-    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2))
-    expect(h.runtime.outbox.status('first')).toBe('pending')
-    expect(h.runtime.outbox.status('second')).toBe('pending')
-    expect(h.runtime.effects.pending('reply', 'second')).toBe(false)
-  } finally {
-    summary.resolve({ summary: 'Earlier' })
-    confirmation.resolve()
-  }
-  await h.runtime.idle()
-  expect(send.mock.calls.map(([message]) => message.id)).toEqual(['elsewhere', 'first', 'second'])
-  expect(h.runtime.outbox.status('second')).toBe('sent')
-})
-
 it('withdraws a stale reminder even while its model summary is running', async () => {
   const { h, notice, send, propose } = await pilot()
   const pending = deferred<unknown>()
   propose.mockImplementationOnce(() => pending.promise)
   h.runtime.communication.notify(notice())
   await vi.waitFor(() => expect(propose).toHaveBeenCalledOnce())
-  h.runtime.communication.notify({ id: 'after-withdrawal', channel: notice().channel, kind: 'notice', text: 'Resolved' })
-  await h.runtime.sendReplies()
-  expect(send).not.toHaveBeenCalled()
   h.runtime.communication.withdraw('system-notice')
-  await h.runtime.sendReplies()
   pending.resolve({ summary: 'A late summary' }); await h.runtime.idle()
-  expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'after-withdrawal' }))
+  expect(send).not.toHaveBeenCalled()
   expect(h.runtime.store.get(KV.communication.notice('system-notice'))?.status).toBe('withdrawn')
 })
 it('recomposes under the latest preference instead of sending an old presentation', async () => {
