@@ -205,6 +205,91 @@ it.each([
   expect(request).toHaveBeenCalledTimes(2)
 })
 
+it.each([403, 503, 429])('only falls back to the live native @ webhook on a definite card rejection (HTTP %i)', async status => {
+  origin.meta.projectDiscussion = true
+  const route = dingTalkTrigger(raw, context)!.route
+  context.state.set(dingTalkRoute('group'), { ...route, expires: Date.now() + 60_000 })
+  const request = vi.fn(async (url: string | URL, _init?: RequestInit) => {
+    if (String(url).endsWith('/accessToken')) return Response.json(token)
+    if (String(url) === route.webhook) return Response.json({ errcode: 0 })
+    return Response.json({}, { status })
+  })
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'reply.schema')
+  const final = { ...mentionNotice({ triggerId: origin.id }), mentions: [
+    { memberId: 'member', userId: 'reviewer', name: 'Reviewer' }, { memberId: 'other', userId: 'owner', name: 'Owner' }] }
+  if (status === 429) {
+    await expect(bot.send(final)).rejects.toMatchObject({ status })
+    expect(request).toHaveBeenCalledTimes(2)
+    return
+  }
+  const result = await bot.send(final)
+  expect(await bot.send(final)).toEqual(result)
+  await bot.send(message({ id: 'late-ack', ticketId: undefined }))
+  expect(notify).not.toHaveBeenCalled()
+  if (status === 403) {
+    expect(result).toMatchObject({ transport: 'session-webhook', mentionStatus: 'requested' })
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(JSON.parse(String(request.mock.calls[2]![1]?.body))).toMatchObject({ at: { atUserIds: ['reviewer', 'owner'] } })
+  } else {
+    expect(result).toMatchObject({ transport: 'group-mention-card', notDelivered: 'deliveryUnknown' })
+    expect(request).toHaveBeenCalledTimes(2)
+  }
+})
+
+it('can still mention on a public card if the project template is rejected and the session expired', async () => {
+  origin.meta.projectDiscussion = true
+  context.state.set(dingTalkRoute('group'), { ...dingTalkTrigger(raw, context)!.route, expires: 0 })
+  const templates: string[] = []
+  const request = async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/accessToken')) return Response.json(token)
+    const body = JSON.parse(String(init?.body))
+    templates.push(body.cardTemplateId)
+    expect(body.imGroupOpenDeliverModel.atUserIds).toEqual({ reviewer: 'Reviewer' })
+    if (body.cardTemplateId === 'reply.schema') return Response.json({}, { status: 403 })
+    return Response.json({ success: true, result: { outTrackId: body.outTrackId,
+      deliverResults: [{ spaceId: 'group', spaceType: 'IM_GROUP', success: true, carrierId: 'public' }] } })
+  }
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'reply.schema')
+  expect(await bot.send(mentionNotice({ triggerId: origin.id }))).toMatchObject({ mentionStatus: 'requested', providerReceiptId: 'public' })
+  expect(templates).toEqual(['reply.schema', '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema'])
+})
+
+it('creates a single completed project card without an audience and leaves worker receipts alone', async () => {
+  origin.meta.projectDiscussion = true
+  await cards.send(message({ id: 'answer', kind: 'notice', text: '已核对。', ticketId: undefined }))
+  expect(notify).not.toHaveBeenCalled()
+  expect(requestBody(0).cardData.cardParamMap).toMatchObject({ flowStatus: '3', markdown: '已核对。' })
+  expect(requestBody(0).imGroupOpenDeliverModel).not.toHaveProperty('atUserIds')
+  await cards.send(message({ id: 'late', ticketId: undefined }))
+  expect(http).toHaveBeenCalledOnce()
+})
+
+it('closes a previously posted processing card and retries its update without repeating the mention', async () => {
+  origin.meta.projectDiscussion = true
+  const first = await receipt()
+  const updates: { outTrackId: string; cardData: { cardParamMap: { flowStatus: string; markdown: string } } }[] = []
+  const request = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/accessToken')) return Response.json(token)
+    const body = JSON.parse(String(init?.body))
+    if (init?.method === 'PUT') {
+      updates.push(body)
+      return updates.length === 1 ? Response.json({}, { status: 503 }) : Response.json({ success: true })
+    }
+    return Response.json({ success: true, result: { outTrackId: body.outTrackId,
+      deliverResults: [{ spaceId: 'group', spaceType: 'IM_GROUP', success: true, carrierId: 'result' }] } })
+  })
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'template.schema')
+  const final = mentionNotice({ triggerId: origin.id, cardId: first.channel.address.cardId! })
+  await expect(bot.send(final)).rejects.toMatchObject({ status: 503 })
+  expect(await bot.send(final)).toMatchObject({ mentionStatus: 'requested', providerReceiptId: 'result' })
+  await bot.send(message({ id: 'late', ticketId: undefined }))
+  expect(request.mock.calls.filter(([url]) => url.endsWith('createAndDeliver'))).toHaveLength(1)
+  expect(updates).toHaveLength(2)
+  expect(updates[1]).toEqual(updates[0])
+  expect(updates[1]).toMatchObject({ outTrackId: first.channel.address.cardId, cardData: { cardParamMap: { flowStatus: '3' } } })
+  expect(updates[1]!.cardData.cardParamMap.markdown).not.toContain(final.text)
+})
+
 it('does not send a second notice after an ambiguous request or process restart', async () => {
   const request = vi.fn(async (url: string) => {
     if (url.endsWith('/accessToken')) return Response.json(token)

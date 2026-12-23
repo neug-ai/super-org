@@ -27,7 +27,7 @@ const receiptText = (trigger: Trigger) => `已收到 ${trigger.channel?.address.
 const triggerKey = (conversation: string, trigger: string) => triggerCards(key(conversation, trigger, ''))
 const closed = (card: Card) => card.closed ?? card.messages?.at(-1)?.flowStatus === '3'
 // These callbacks were filtered out of general intake and have their own project reply handler.
-function projectOwned(trigger: Trigger | undefined): boolean {
+export function projectOwned(trigger: Trigger | undefined): boolean {
   const meta = trigger?.meta
   return trigger?.source === 'dingtalk' &&
     (meta?.projectDiscussion === true || meta?.projectEnrollment === true || meta?.projectMeeting === true)
@@ -231,17 +231,20 @@ export const groupMentionTemplate = '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema
 
 /** Send a completed card with the mention on the IM group delivery model. */
 export async function sendGroupMentionCard(http: typeof fetch, token: string, messageId: string,
-  target: { conversationId: string; robotCode: string; recipients: { userId: string; name: string }[] }, content: { title: string; text: string }) {
-  const outTrackId = key('dingtalk-mention-notice', messageId)
+  target: { conversationId: string; robotCode: string; recipients: { userId: string; name: string }[] },
+  content: { title: string; text: string }, replyTemplate?: string) {
+  const outTrackId = key(replyTemplate ? 'dingtalk-mention-reply' : 'dingtalk-mention-notice', messageId)
+  const cardParamMap = replyTemplate ? { flowStatus: '3', status: '完成', title: content.title, markdown: content.text,
+    replyHint: '---\n\n引用此卡片以回复消息。' } : { flowStatus: '3', msgContent: content.text, staticMsgContent: '',
+    sys_full_json_obj: JSON.stringify({ order: ['msgContent'] }), config: JSON.stringify({ autoLayout: true }) }
   const response = await http(createAndDeliver, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
     headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': token },
-    body: JSON.stringify({ cardTemplateId: groupMentionTemplate, outTrackId, userIdType: 1,
+    body: JSON.stringify({ cardTemplateId: replyTemplate ?? groupMentionTemplate, outTrackId, userIdType: 1,
       openSpaceId: `dtv1.card//IM_GROUP.${target.conversationId}`,
       imGroupOpenSpaceModel: { supportForward: false, lastMessageI18n: { zh_CN: content.title } },
       imGroupOpenDeliverModel: { robotCode: target.robotCode, atUserIds: Object.fromEntries(target.recipients.map(item => [item.userId, item.name])) },
-      cardData: { cardParamMap: { flowStatus: '3', msgContent: content.text, staticMsgContent: '',
-        sys_full_json_obj: JSON.stringify({ order: ['msgContent'] }), config: JSON.stringify({ autoLayout: true }) } },
+      cardData: { cardParamMap },
     }),
   })
   if (!response.ok) {
@@ -287,7 +290,7 @@ export class DingTalkCards {
   }
 
   /** Called in the same transaction as intake; no model call or remote API delays the receive ACK. */
-  received(trigger: Trigger): void {
+  received(trigger: Trigger, showReceipt = true): void {
     const conversation = trigger.channel!.address.conversationId!
     const binding = triggerKey(conversation, trigger.id)
     if (this.context.state.get(binding)) return
@@ -296,7 +299,7 @@ export class DingTalkCards {
     this.context.state.set(cards(id), this.context.state.get(cards(id)) ?? { triggerId: trigger.id, conversationId: conversation,
       templateId: this.templateId, used: false, sent: false, closed: false,
       ...trigger.source === 'github' && trigger.human && trigger.addressed ? { githubMentions: [trigger.id] } : {} })
-    this.context.notify({ id, kind: 'notice',
+    if (showReceipt) this.context.notify({ id, kind: 'notice',
       channel: { ...trigger.channel!, address: { ...trigger.channel!.address, cardId: id } }, text: receiptText(trigger) })
   }
 
@@ -328,11 +331,31 @@ export class DingTalkCards {
     })
   }
 
+  /** Finish a processing card already posted before the targeted result (e.g. during an upgrade).
+   * The separate native mention has its own durable receipt. A failed PUT may safely retry only this update. */
+  async finishTargeted(message: OutboundMessage, text: string): Promise<void> {
+    const { conversationId, triggerId } = message.channel.address
+    if (!conversationId || !triggerId) return
+    const trigger = this.context.triggers.get(triggerId)
+    if (!trigger || !projectOwned(trigger) || trigger.channel?.address.conversationId !== conversationId) return
+    // Reserve this round even if an old receipt is still waiting for its first retry.
+    this.received(trigger, false)
+    const id = this.context.state.get(triggerKey(conversationId, triggerId))
+    const card = id && this.context.state.get(cards(id))
+    if (!id || !card || card.triggerId !== triggerId || card.conversationId !== conversationId ||
+      closed(card) && !card.messages?.some(item => item.id === message.id)) return
+    if (!card.sent) {
+      this.context.state.set(cards(id), { ...card, used: true, closed: true })
+      return
+    }
+    await this.send({ ...message, text, kind: 'notice', channel: { ...message.channel, address: { conversationId, triggerId, cardId: id } } })
+  }
+
   async send(message: OutboundMessage): Promise<void> {
     // The fallback send path must register the event binding before creating a card.
     const incoming = message.channel.address.triggerId
     const event = incoming ? this.context.triggers.get(incoming) : undefined
-    if (event?.channel?.source === 'dingtalk' && !message.channel.address.cardId) this.received(event)
+    if (event?.channel?.source === 'dingtalk' && !message.channel.address.cardId) this.received(event, !projectOwned(event))
     message = bindDingTalkReply(this.context, message)
     const conversationId = message.channel.address.conversationId!
     const triggerId = message.channel.address.triggerId
@@ -350,7 +373,7 @@ export class DingTalkCards {
     const ownedByProject = projectOwned(origin)
     // Delivery retries can bring an older acknowledgement back after a verified project outcome.
     // Keep retries of the final outcome deliverable, but never reopen its card for new progress.
-    if (ownedByProject && message.kind === 'acknowledgement' && saved?.messages?.some(item => item.flowStatus === '3')) return
+    if (ownedByProject && message.kind === 'acknowledgement' && saved && closed(saved)) return
     this.context.state.set(deliveries(message.id), id)
     const card: Card = saved ?? { triggerId: origin.id, conversationId, templateId: this.templateId, used: false, sent: false }
     card.templateId ||= this.templateId
@@ -368,7 +391,12 @@ export class DingTalkCards {
     const eventLabel = cardOrigin.channel?.address.eventLabel
     const heading = [taskLabel, eventLabel].filter(Boolean).join(' · ')
     const flowStatus = placeholder ? card.informational ? '3' : '2' : card.messages!.at(-1)!.flowStatus
-    const text = [receiptText(cardOrigin), ...card.messages?.map(item => item.text) ?? []].join('\n\n---\n\n')
+    const parts = ownedByProject && !placeholder ? [] : [receiptText(cardOrigin)]
+    for (const item of card.messages ?? []) {
+      if (ownedByProject && flowStatus === '3' && item.flowStatus === '2') continue
+      parts.push(item.text)
+    }
+    const text = parts.join('\n\n---\n\n')
     const data = { title: [heading, this.robotName].filter(Boolean).join(' '),
       status: flowStatus === '2' ? '输出中' : '完成',
       markdown: heading ? `${heading}\n\n${text}` : text, flowStatus,

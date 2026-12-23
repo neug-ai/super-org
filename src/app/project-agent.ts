@@ -8,6 +8,7 @@ import type { Effects } from './effects.ts'
 import type { ProjectEvents } from './project-events.ts'
 import type { ProjectPlanner } from './project-planning.ts'
 import { ProjectError } from './projects.ts'
+import { currentReview, reviewReference } from './project-deliveries.ts'
 import type { Store } from './store.ts'
 import { recentProjectConversation, webConversation } from './project-conversation-history.ts'
 import type { ProjectToolResult, ProjectTools } from './project-tools.ts'
@@ -275,7 +276,10 @@ export class ProjectAgent {
         + '部分测试通过只作为执行报告中的进展。未解除依赖时仍可说明哪些准备能并行，以及正式执行还需哪个交付。',
       '负责人报告任务已经做完并提供可核对交付时，用 delivery.submit 进入待验证。无需另问是否开工或是否进入待验证。阶段成果、无法核对的完成说法或验收条件暂未满足时，先保存实际进展。在原任务用 review.decide 记录指定版本的验证反馈、通过或退回。只有人明确给出结论才能结束待验证；部分核对或未给结论用 feedback。项目成员可用自己的身份验证；任务负责人代录时要提供成员正文明确给出的实际验证人 reviewerName。'
         + '若 message.reviewId 有值，只能处理引用的版本。仅在发起者明确要求把大型验证工作拆为单独任务时使用 task.create，并说明工作范围和关联原任务；单独任务完成不代表原交付已通过。',
-      '取消任务由本机管理员在项目面板确认并填写原因。收到取消请求时指出相关任务和取消入口，保留现有状态。',
+      ...(!run.event ? ['当前成员明确要求关闭、关掉或结束某项任务（如“关掉这个任务，已经结束了”）时，优先用 task.request_close 提交待验证。'
+        + '成员无需是负责人。即使交付证据不全、仅部分完成也可申请核验，说明尚待核对的部分。不要只登记进展、建议取消、停工单或代为验收。'
+        + '已待验证时保留原版，说明仍需人工验证。询问如何关闭、不要关闭、以后再关或仅引用他人的请求都不授权关闭。'
+        + '只有明确要求取消、作废或放弃任务时才指出本机管理员取消入口，保留状态。意图或对象有歧义时先问清。'] : []),
       '验收条件可以在用户要求下结合目标拟出。已知范围能作合理判断时直接提出和应用，缺少实质决定时问清。',
       '已有工具结果证明成功后再描述已完成的操作。需要调用工具时先返回 calls，下一轮会收到实际结果；全部处理完时 calls 为空，reply 给出结果、说明或具体问题。',
       '遵守 conversationPreference 的格式和自然语言风格。成员要求后续持续改变消息风格时，使用会话偏好工具保存；未保存不得承诺以后一直记得。本次排版要求只影响本次答复，无需改项目或建任务。',
@@ -351,6 +355,9 @@ export class ProjectAgent {
           : call.tool
         if (run.event && (!allowed.includes(tool) || (args.taskId !== undefined && args.taskId !== run.event.taskId)))
           throw new ProjectError(403, 'Autonomous follow-up is limited to the event task and its published tools')
+        if (tool === 'review.decide' && (run.steps.some(previous => previous.results.some(result => result.closureTaskId === args.taskId)) ||
+          step.calls.some(item => item.tool === 'task.request_close' && JSON.parse(item.arguments).taskId === args.taskId)))
+          throw new ProjectError(409, '关闭请求只能提交待验证。请在待验证后另行提供人工验证结论。')
         return host.tools.execute(tool, args, { ...run.message, event: run.event,
           executionMaterials: { attachments, links: run.references?.links }, operationId: key(run.id, String(run.turn), String(index)) })
       }))
@@ -374,8 +381,15 @@ export class ProjectAgent {
     const results = run.steps.flatMap(step => step.results)
     const groupReply = !run.event && channel.source === run.message.channel.source &&
       channel.thread === run.message.channel.thread && this.host.channels.supports(channel.source)
+    const closures = new Set(results.flatMap(result => result.closureTaskId ?? []))
+    const pending = groupReply && closures.size && !failed
+      ? this.host.store.get(KV.projects.project(run.message.projectId))?.tasks.flatMap(task => {
+        const review = closures.has(task.id) && task.status === 'in-review' && currentReview(task)
+        return review && review.status === 'pending' ? [{ task, reference: reviewReference(review) }] : []
+      }) ?? [] : []
     const participants = [
       ...(run.audience?.memberIds ?? []),
+      ...pending.flatMap(({ task }) => task.ownerId ?? []),
       ...(run.message.mentions?.members.map(member => member.memberId) ?? []),
       ...results.flatMap(result => result.participantId ?? result.replyMention ?? []),
     ]
@@ -389,7 +403,8 @@ export class ProjectAgent {
     const documentErrors = documentFailures.map(result => `「${result.name}」读取未完成。${result.error}`)
     if (documentFailures.some(result => result.resolution !== 'deployment'))
       documentErrors.push('如果需要机器人根据这份资料处理，可以直接在群里上传导出的可访问文件。')
-    run.reply = [reply.trim(), failed ? '' : attachmentReply(run.attachmentResults ?? []), ...(audience?.errors ?? []),
+    run.reply = [reply.trim(), ...pending.filter(item => !reply.includes(item.reference)).map(({ task, reference }) => `「${task.title}」待验证 ${reference}`),
+      failed ? '' : attachmentReply(run.attachmentResults ?? []), ...(audience?.errors ?? []),
       documentErrors.join('\n'),
       material ? materialReference(run.id) : ''].filter(Boolean).join('\n\n')
     delete run.pending

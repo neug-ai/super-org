@@ -18,7 +18,9 @@
 
 ## 投递与状态
 
-首条平台回执创建卡片。后续通过卡片实例更新发送完整 Markdown 正文，完成时保留累计内容。工单处理状态来自执行记录，卡片的「处理中」表示本轮尚在等待结果。
+工单的首条平台回执创建卡片。后续通过卡片实例更新发送完整 Markdown 正文，完成时保留累计内容。工单处理状态来自执行记录，卡片的「处理中」表示本轮尚在等待结果。
+
+项目群对话在确定最终回复和收件人后投放一张完成卡片。钉钉在[群卡片投放](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk/card_1_0#CreateAndDeliverRequestImGroupOpenDeliverModel)时接收 `atUserIds`，[更新卡片](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk/card_1_0#UpdateCardRequest)只能更新内容等信息。启用自定义回复模板时，系统优先用它同时投放正文和原生 @。只启用主动提醒卡片时，定向回复使用公开模板。升级时已发出「处理中」卡片的在途请求会在定向回复后更新旧卡片的状态。
 
 状态、消息 ID 和累计正文由钉钉适配器维护，出站队列保存实际投递结果。模板为空时使用常规发送方式。 [沟通事件与发送回执](../docs/events/communication.zh-CN.md)
 
