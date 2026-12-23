@@ -84,6 +84,26 @@ export class ProjectReviews {
     return this.submit(context, taskId, { summary, links })
   }
 
+  /** A human can ask the team to review the existing work without submitting a result on the owner's behalf. */
+  requestClosure(context: ReviewContext, taskId: string, text: string, quotedReviewId?: string) {
+    context = Context.strip().parse(context)
+    const { project, task } = this.authorize(context, taskId)
+    const actor = project.members.find(member => member.id === context.actorId)
+    if (context.channel.source === 'execution' || isProjectAgent(actor) || !text.trim())
+      throw new ProjectError(403, '请由人工项目成员在当前消息中明确提出关闭请求。')
+    const review = currentReview(task)
+    if (quotedReviewId && (quotedReviewId !== review?.id || review.status !== 'pending'))
+      throw new ProjectError(409, '引用的验收与当前任务版本不符，请核对后再申请关闭。')
+    if (review?.status === 'pending') return { status: 'in-review', reviewId: review.id }
+    if (task.reviewOf || !['todo', 'in-progress'].includes(task.status))
+      throw new ProjectError(409, '只能为待办或进行中的原任务申请关闭。')
+    const progress = task.progress?.at(-1)
+    const summary = [`${actor?.name ?? '本机管理者'}申请关闭任务，待人工核验。原文：${text.trim().slice(0, 8000)}`,
+      progress && `最近登记的进展：${progress.summary.slice(0, 3000)}`].filter(Boolean).join('\n')
+    // The originating group gets the review reference and owner mention on the Agent's final reply.
+    return this.submit(context, taskId, { summary, links: [] }, this.host.channels.matches(project, context.channel))
+  }
+
   decide(context: ReviewContext, taskId: string, reviewId: string, outcome: ReviewOutcome, reason: string,
     quotedReviewId?: string, links?: string[], reviewerName?: string) {
     context = Context.strip().parse(context)

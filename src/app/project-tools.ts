@@ -43,7 +43,7 @@ export interface ProjectToolContext {
   /** Original files and links resolved for this turn by the project Agent. */
   executionMaterials?: ExecutionMaterials
 }
-export interface ProjectToolResult { summary: string; data?: unknown; replyChannel?: ChannelRef; replyMention?: string; participantId?: string; completion?: 'effect' }
+export interface ProjectToolResult { summary: string; data?: unknown; replyChannel?: ChannelRef; replyMention?: string; participantId?: string; closureTaskId?: string; completion?: 'effect' }
 type ToolAvailability = Pick<ProjectToolContext, 'channel' | 'projectId' | 'messageId' | 'actorId' | 'event' | 'mentions'>
 export interface ProjectOperation {
   name: string
@@ -307,6 +307,14 @@ export class ProjectTools {
         if (!host.reply) throw new ProjectError(409, 'Repository discussion replies are unavailable')
         return { summary: '讨论回复已登记，实际投递以回执为准。', data: host.reply(context, args.taskId, args.url, args.text),
           ...(context.event ? { replyChannel: host.channels.forNotice(this.projects.detail(context.projectId)) ?? projectWebChannel(context.projectId) } : {}) }
+      }))
+    this.register(operation('task.request_close', '当前成员明确请求关闭、关掉或结束指定任务时，按当前请求和已有进展申请待验证。无需是负责人。询问、否定、未来计划、取消或作废不适用。不会直接完成任务。',
+      z.strictObject({ taskId: id }), (context, { taskId }) => {
+        if (context.event) throw new ProjectError(403, '自动事件不能申请关闭任务。')
+        const data = host.reviews.requestClosure(context, taskId, context.text ?? '', context.reviewId)
+        return { summary: data.status === 'in-review' ? '该任务已在待验证，无需重复提交。'
+          : data.status === 'disabled' ? '请求验收事件已关闭，任务状态未变。' : '关闭请求已登记，请核对任务是否进入待验证。',
+          data, closureTaskId: taskId, participantId: context.actorId ?? undefined }
       }))
     this.register(operation('delivery.submit', '提交实际任务成果和证据，让原任务进入待验证。仅历史关联验收任务在此工具填写 outcome；通常使用 review.decide 记录结论。',
       TaskDelivery.extend({ taskId: id }), (context, { taskId, ...evidence }) => ({

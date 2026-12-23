@@ -115,6 +115,43 @@ it('records a network review under the authenticated human member and only for t
   } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
 })
 
+it('allows a human teammate to request review of current work without impersonating the owner', async () => {
+  const { h, projects, id, owner, other, context, change } = await pilot()
+  const task = change({ kind: 'task', value: { title: 'Report', ownerId: owner.id, acceptance: 'Check both cases' } }).tasks.at(-1)!
+  const tools = h.runtime.projectTools!
+  const input = { taskId: task.id }
+  const sender = { ...context('close', other.id), messageId: 'close', text: '请关闭报告任务' }
+  tools.execute('progress.record', { ...input, summary: 'First case tested, second pending', workStarted: true },
+    { ...context('progress'), messageId: 'progress' })
+  expect(projects.detail(id).tasks.at(-1)?.status).toBe('in-progress')
+  expect(() => tools.execute('delivery.submit', { ...input, summary: 'Complete' }, sender)).toThrow('负责人')
+  expect(() => tools.execute('task.request_close', input, { ...sender, actorId: 'outsider' })).toThrow('成员')
+  expect(() => tools.execute('task.request_close', input, { ...sender, text: '' })).toThrow('当前消息')
+  expect(() => tools.execute('task.request_close', input, { ...sender, reviewId: 'another-version' })).toThrow('版本')
+  expect(() => tools.execute('task.request_close', { ...input, outcome: 'accepted' }, sender)).toThrow()
+  const agent = change({ kind: 'add-agent' }).members.find(member => member.accounts.some(account => account.provider === 'agent'))!
+  expect(() => tools.execute('task.request_close', input, { ...sender, actorId: agent.id })).toThrow('人工项目成员')
+  tools.execute('task.request_close', input, sender)
+  await h.runtime.idle()
+  const pending = projects.detail(id).tasks.at(-1)!
+  const review = currentReview(pending)!
+  expect(pending.status).toBe('in-review')
+  expect(review.evidence.summary).toContain(sender.text)
+  expect(review.evidence.summary).toContain(other.name)
+  expect(review.evidence.summary).toContain('First case tested, second pending')
+  expect(tools.execute('task.request_close', input, { ...sender, operationId: 'again' }).data)
+    .toMatchObject({ status: 'in-review', reviewId: review.id })
+  await h.runtime.idle()
+  expect(projects.detail(id).tasks.at(-1)?.reviews).toEqual([review])
+  expect(() => tools.execute('review.decide', { ...input, reviewId: review.id, outcome: 'accepted', reason: 'done' },
+    { ...context('self'), messageId: 'self' })).toThrow('其他人验证')
+  tools.execute('review.decide', { ...input, reviewId: review.id, outcome: 'rejected', reason: 'Missing test' },
+    { ...context('reject', other.id), messageId: 'reject' })
+  await h.runtime.idle()
+  expect(projects.detail(id).tasks.at(-1)?.status).toBe('in-progress')
+  expect(() => tools.execute('task.request_close', input, { ...sender, reviewId: review.id })).toThrow('版本')
+})
+
 it('verifies both human and Agent deliveries on their original tasks without assigning a reviewer', async () => {
   const { h, id, owner, other, projects, context, change } = await pilot()
   const roster = change({ kind: 'add-agent' })

@@ -277,6 +277,68 @@ it('can disable project message handling with JSON and stops proposals disabled 
   expect(h.runtime.projectEvents.list({ projectId: id })[0]).toMatchObject({ status: 'ignored' })
 })
 
+it('turns a member’s close request into one pending review and one completed DingTalk reply with all participants', async () => {
+  const { h, projects, id, member, assignee, change, propose } = await pilot()
+  change({ kind: 'add-member', memberId: assignee.id })
+  const task = change({ kind: 'task', value: { title: '汇总实验', ownerId: assignee.id, acceptance: '全部复测' } }).tasks.at(-1)!
+  const input = '关掉任务「汇总实验」，这轮已经结束了'
+  const requests: { url: string; body: { cardData: { cardParamMap: { markdown: string } } } }[] = []
+  const http = async (url: string | URL | Request, options?: RequestInit) => {
+    if (String(url).endsWith('/accessToken')) return Response.json({ accessToken: 'token', expireIn: 7200 })
+    const body = JSON.parse(String(options?.body))
+    requests.push({ url: String(url), body })
+    return Response.json({ success: true, result: { outTrackId: body.outTrackId,
+      deliverResults: [{ spaceType: 'IM_GROUP', spaceId: 'test-group', success: true, carrierId: 'card' }] } })
+  }
+  let bot!: DingTalk
+  const kind = dingTalkKind(message => bot.send(message))
+  h.runtime.sources.register(kind)
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, sources: { ...settings.sources, dingtalk: { enabled: true, config: {} } } })
+  let receive!: (frame: { headers: { messageId: string }; data: string }) => Promise<void>
+  const callback = vi.spyOn(DWClient.prototype, 'registerCallbackListener').mockImplementation(function (this: DWClient, _topic, fn) {
+    receive = fn as typeof receive; return this
+  })
+  const ack = vi.spyOn(DWClient.prototype, 'socketCallBackResponse').mockImplementation(() => {})
+  try {
+    bot = new DingTalk(h.runtime.context(kind), { clientId: 'test', clientSecret: 'test' }, () => {}, http as typeof fetch,
+      'reply.schema', undefined, dingTalkProjectIntake(projects, h.runtime.projectPlanning, undefined, h.runtime.projectAgent), 'card')
+    propose.mockImplementationOnce(async prompt => {
+      expect(prompt).toContain('优先用 task.request_close')
+      expect(prompt).toContain(input)
+      return { calls: [call('task.request_close', { taskId: task.id })], reply: '' }
+    }).mockImplementation(async () => ({ ...done('请核对待验证的实验结果。'), audience: { mode: 'participants', memberIds: [member.id] } }))
+    const frame = { headers: { messageId: 'frame' }, data: JSON.stringify({ msgId: 'close', conversationId: 'test-group',
+      conversationType: '2', isInAtList: true, chatbotUserId: 'bot', senderStaffId: 'member', senderCorpId: 'test-corp',
+      robotCode: 'robot', msgtype: 'text', text: { content: input },
+      sessionWebhook: 'https://oapi.dingtalk.com/robot/send?fixture', sessionWebhookExpiredTime: Date.now() + 60000 }) }
+    await receive(frame)
+    await receive(frame)
+    await h.runtime.idle()
+    expect(ack).toHaveBeenCalledTimes(2)
+    const current = projects.detail(id).tasks.at(-1)!
+    expect(current).toMatchObject({ ownerId: assignee.id, status: 'in-review', completedAt: null,
+      reviews: [{ status: 'pending', requirements: { acceptance: '全部复测' }, evidence: { summary: expect.stringContaining(input) } }] })
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({ url: 'https://api.dingtalk.com/v1.0/card/instances/createAndDeliver',
+      body: { cardTemplateId: 'reply.schema', imGroupOpenDeliverModel: { atUserIds: { member: member.name, assignee: assignee.name } },
+        cardData: { cardParamMap: { flowStatus: '3', markdown: expect.stringContaining('请核对待验证的实验结果。') } } } })
+    expect(requests[0]!.body.cardData.cardParamMap.markdown).toContain(current.reviews![0]!.id.slice(0, 8))
+  } finally { callback.mockRestore(); ack.mockRestore() }
+})
+
+it('keeps a web close request pending even if the model tries to accept it in the same conversation turn', async () => {
+  const { projects, id, member, change, propose, say } = await pilot()
+  const task = change({ kind: 'task', value: { title: '复测', ownerId: member.id } }).tasks.at(-1)!
+  propose.mockResolvedValueOnce({ calls: [call('task.request_close', { taskId: task.id })], reply: '' })
+    .mockImplementationOnce(async () => ({ calls: [call('review.decide', { taskId: task.id,
+      reviewId: projects.detail(id).tasks.at(-1)!.reviews![0]!.id, outcome: 'accepted', reason: '已经结束' })], reply: '' }))
+    .mockResolvedValueOnce(done('已提交待验证。'))
+  const run = await say('close', '把复测任务关闭')
+  expect(run.steps.at(-1)?.error).toContain('另行提供人工验证结论')
+  expect(projects.detail(id).tasks.at(-1)).toMatchObject({ status: 'in-review', reviews: [{ status: 'pending' }] })
+})
+
 it('continues DingTalk conversation, reads local knowledge, and retains project commands and native quotes', async () => {
   const { h, projects, id, task, propose, say } = await pilot(fileURLToPath(new URL('../docs/', import.meta.url)))
   const send = vi.fn(async () => {})

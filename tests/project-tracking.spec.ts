@@ -164,11 +164,24 @@ it.each(['group-api', 'card'] as const)('follows up through Mock DingTalk (%s), 
   assertions()
 })
 
-it('addresses the people involved in a group reply, once, including a factual progress confirmation', async () => {
-  const { task, owner, propose, say, http, runtime, detail } = await pilot('14:00', false, 'card')
+it.each(['card', 'group-api'] as const)('addresses the people involved in a group reply once in %s mode', async mode => {
+  const { task, owner, propose, say, http, runtime, detail } = await pilot('14:00', false, mode)
   const audience = (memberIds: string[], mode = 'participants') => ({ mode, memberIds })
-  const bodies = () => http.mock.calls.filter(([url]) => String(url).includes('/robot/send?'))
-    .map(([, init]) => JSON.parse(String(init?.body)))
+  const expectReply = (text: string, recipients: Record<string, string>) => {
+    const bodies = http.mock.calls.filter(([url]) => !String(url).endsWith('/accessToken')).map(([, init]) => JSON.parse(String(init?.body)))
+    const ids = Object.keys(recipients)
+    if (!ids.length) {
+      expect(bodies.some(body => body.at || body.imGroupOpenDeliverModel?.atUserIds)).toBe(false)
+      expect(bodies.at(-1)?.text?.content).toBe(text)
+    } else if (mode === 'card') {
+      expect(bodies).toHaveLength(1)
+      expect(bodies[0].imGroupOpenDeliverModel.atUserIds).toEqual(recipients)
+      expect(bodies[0].cardData.cardParamMap).toMatchObject({ flowStatus: '3', msgContent: text })
+    } else {
+      expect(bodies.filter(body => body.at)).toEqual([{ msgtype: 'text', text: { content: `${ids.map(id => '@' + id).join(' ')} ${text}` },
+        at: { atUserIds: ids, isAtAll: false } }])
+    }
+  }
   const alice = owner('甲'), carol = owner('丙')
   http.mockClear()
   propose.mockResolvedValueOnce(tool('progress.record', { taskId: task.id, summary: '甲已确认准备工作汇报。' }))
@@ -177,8 +190,7 @@ it('addresses the people involved in a group reply, once, including a factual pr
   await say('report-confirmed', '登记一下，这份汇报通过了。')
   await runtime.idle()
   expect(detail().tasks[1]?.progress).toHaveLength(1)
-  expect(bodies().filter(body => body.at)).toEqual([{ msgtype: 'text', text: { content: '@alice 甲已确认汇报，任务仍待试玩。' },
-    at: { atUserIds: ['alice'], isAtAll: false } }])
+  expectReply('甲已确认汇报，任务仍待试玩。', { alice: '甲' })
 
   http.mockClear()
   propose.mockImplementationOnce(async (_prompt, ...args: unknown[]) => {
@@ -187,15 +199,14 @@ it('addresses the people involved in a group reply, once, including a factual pr
   })
   await say('participants', '说明这次是谁确认、谁试玩。')
   await runtime.idle()
-  expect(bodies().filter(body => body.at)).toEqual([{ msgtype: 'text', text: { content: '@alice @carol 甲确认结果，丙完成试玩。' },
-    at: { atUserIds: ['alice', 'carol'], isAtAll: false } }])
+  expectReply('甲确认结果，丙完成试玩。', { alice: '甲', carol: '丙' })
 
   http.mockClear()
   propose.mockResolvedValueOnce(tool('task.update', { taskId: task.id, changes: { ownerId: alice } }))
     .mockResolvedValueOnce({ ...done('试玩改由甲负责。'), audience: audience([]) })
   await say('assign', '这项试玩现在交给甲。', 'carol')
   await runtime.idle()
-  expect(bodies().filter(body => body.at).map(body => body.at.atUserIds)).toEqual([['alice']])
+  expectReply('试玩改由甲负责。', { alice: '甲' })
 
   http.mockClear()
   propose.mockResolvedValueOnce(tool('progress.record', { taskId: task.id, summary: '更新准备进度。' }))
@@ -203,14 +214,14 @@ it('addresses the people involved in a group reply, once, including a factual pr
   await say('quiet-progress', '只记录，不要提醒人。')
   await runtime.idle()
   expect(detail().tasks[1]?.progress).toHaveLength(2)
-  expect(bodies().filter(body => body.at)).toEqual([])
+  expectReply('已保存进展。', {})
 
   http.mockClear()
   propose.mockResolvedValueOnce(tool('progress.record', { taskId: task.id, summary: '更新确认结果。' }))
     .mockResolvedValueOnce({ ...done('已记录，请核对最新结果。'), audience: audience([carol], 'only') })
   await say('only-carol', '登记我的进展，只通知丙。')
   await runtime.idle()
-  expect(bodies().filter(body => body.at).map(body => body.at.atUserIds)).toEqual([['carol']])
+  expectReply('已记录，请核对最新结果。', { carol: '丙' })
 })
 
 it('uses a configurable project clock with zero inbound messages and reads subsequent web progress without dispatching', async () => {
