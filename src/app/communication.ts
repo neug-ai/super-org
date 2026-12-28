@@ -3,6 +3,7 @@ import { projectWebChannel, type ProjectChannels } from './project-channels.ts'
 import { key, type ChannelRef, type OutboundMessage, type MessagePresentation } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import type { ProjectEventDefinition } from '../sources/project-events.ts'
+import { decideProgressNotice, type ProgressDecision, type ProgressNotice } from './progress-notice.ts'
 import type { ProjectPlanner } from './project-planning.ts'
 import type { Effects } from './effects.ts'
 import type { ProjectEvents } from './project-events.ts'
@@ -14,7 +15,10 @@ const id = z.string().min(1).max(300)
 export const CommunicationPreference = z.strictObject({ format: z.enum(['text', 'markdown']), instruction: z.string().trim().max(2000) })
 export type CommunicationPreference = z.output<typeof CommunicationPreference>
 export interface ConversationPreference { revision: number; value: CommunicationPreference; actorId: string | null; updatedAt: string }
-export interface ComposedNotice { status: 'pending' | 'rendered' | 'withdrawn'; message: OutboundMessage }
+export interface ComposedNotice {
+  status: 'pending' | 'rendered' | 'withdrawn'; message: OutboundMessage
+  progress?: ProgressNotice; reason?: ProgressDecision['reason']
+}
 const Channel = z.strictObject({ source: id, thread: id, address: z.record(z.string(), z.string()) })
 const Request = z.strictObject({ projectId: id, actorId: id.nullable(), channel: Channel, target: Channel,
   operationId: id, revision: z.number().int().nonnegative(), value: CommunicationPreference })
@@ -101,14 +105,14 @@ export class Communication {
       format: message.format ?? preference.value.format }
   }
 
-  notify(message: OutboundMessage): void {
+  notify(message: OutboundMessage, progress?: ProgressNotice): void {
     const event = this.host.events.processing()
     if (!message.origin && event?.projectId) message = { ...message, origin: { projectId: event.projectId, eventId: event.id, taskId: event.taskId } }
-    if (!message.presentation) { this.host.outbox.send(this.prepare(message)); return }
+    if (!progress && !message.presentation) { this.host.outbox.send(this.prepare(message)); return }
     this.host.store.atomic(() => {
       if (this.host.store.get(KV.communication.notice(message.id)) || this.host.store.replyStatus(message.id)) return
-      this.host.store.set(KV.communication.notice(message.id), { status: 'pending', message })
-      if (this.host.planner() && message.presentation?.evidence) {
+      this.host.store.set(KV.communication.notice(message.id), { status: 'pending', message, progress })
+      if (progress || this.host.planner() && message.presentation?.evidence) {
         this.host.outbox.reserve(message)
         this.host.effects.enqueue('message-compose', message.id, { id: message.id })
       } else this.deliver(message.id, message.presentation!)
@@ -143,7 +147,23 @@ export class Communication {
 
   private async compose(id: string): Promise<void> {
     const current = this.host.store.get(KV.communication.notice(id))
-    if (current?.status !== 'pending' || !current.message.presentation) return
+    if (current?.status !== 'pending') return
+    if (current.progress) {
+      const { store, channels, outbox, lifetime } = this.host
+      const decision = await decideProgressNotice(store, channels, this.host.planner(), current.message, current.progress, lifetime)
+      lifetime.throwIfAborted()
+      store.atomic(() => {
+        if (store.get(KV.communication.notice(id))?.status !== 'pending') return
+        current.reason = decision.reason
+        current.status = decision.text ? 'rendered' : 'withdrawn'
+        if (decision.text) current.message = { ...current.message, text: decision.text }
+        store.set(KV.communication.notice(id), current)
+        if (decision.text) outbox.send(current.message, 'rendered')
+        else outbox.withdraw(id)
+      })
+      return
+    }
+    if (!current.message.presentation) return
     const content = current.message.presentation
     const preference = this.read(current.message.channel)
     let summary = content.summary

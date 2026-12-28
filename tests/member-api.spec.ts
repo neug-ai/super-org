@@ -17,11 +17,17 @@ afterEach(async () => {
   if (directory) rmSync(directory, { recursive: true, force: true })
 })
 
-const proposed = { action: 'progress', workStarted: true, summary: '完成首批实验', blocker: '', reply: '结果已整理。' }
+const proposed = { private: false, action: 'progress', workStarted: true, summary: '完成首批实验', blocker: '', reply: '结果已整理。' }
 
 async function setup() {
   const propose = vi.fn()
-  const h = host = await startRuntime(undefined, undefined, undefined, undefined, undefined, { name: 'Test planner', propose })
+  const assess = vi.fn(async (prompt: string) => ({
+    reason: 'milestone', publicSummary: JSON.parse(prompt.split('\n').at(-1)!).summary as string,
+  }))
+  const h = host = await startRuntime(undefined, undefined, undefined, undefined, undefined, {
+    name: 'Test planner', propose: (prompt, schema, signal) =>
+      'publicSummary' in (schema as { properties: object }).properties ? assess(prompt) : propose(prompt, schema, signal),
+  })
   const send = vi.fn(async (_message: OutboundMessage): Promise<SourceDelivery> => ({ transport: 'application-group-api', providerReceiptId: 'secret' }))
   h.runtime.sources.register(dingTalkKind(send))
   const store = h.runtime.store
@@ -51,7 +57,7 @@ async function setup() {
   const progress = { action: 'progress', projectId: p.id, taskId, requestKey: 'run-1',
     body: { summary: '10 of 12', workStarted: true, expectedProjectRevision: p.revision } }
   const message = { action: 'message', projectId: p.id, requestKey: 'turn-1', body: { text: '记录首批实验已完成', intent: 'apply' } }
-  return { h, grant, authorize, call, send, propose, progress, message, task, p, change }
+  return { h, grant, authorize, call, send, propose, assess, progress, message, task, p, change }
 }
 
 it('applies once with the real owner, preserves queue order and returns a private durable receipt', async () => {
@@ -102,7 +108,7 @@ it('keeps a future plan todo and honors a private report', async () => {
   expect(send).not.toHaveBeenCalled()
 })
 
-it('runs natural language through the project planner once and enforces scope before committing', async () => {
+it('extracts a natural language report once and enforces scope before committing', async () => {
   const { h, call, message, task, propose, send } = await setup()
   propose.mockResolvedValue({ ...proposed, taskId: task().id })
   expect(call(message)).toMatchObject({ business: { state: 'queued' } })
@@ -110,7 +116,7 @@ it('runs natural language through the project planner once and enforces scope be
   await h.runtime.idle()
   expect(propose).toHaveBeenCalledTimes(1)
   expect(propose.mock.calls[0]![0]).not.toContain('Unrelated')
-  expect(propose.mock.calls[0]![0]).toContain('已允许 Super Org')
+  expect(propose.mock.calls[0]![0]).toContain('Super Org 会另行判断')
   expect(call(message)).toMatchObject({ business: { state: 'applied' }, groupDelivery: { state: 'accepted' } })
   expect(task().status).toBe('in-progress')
   expect(send).toHaveBeenCalledTimes(1)
@@ -359,5 +365,90 @@ it('never falls back to another project when membership changes after an unscope
   await h.runtime.idle()
   expect(call({ action: 'operation', operationId: operation.operationId })).toMatchObject({ business: { state: 'rejected' } })
   expect(propose).not.toHaveBeenCalled()
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('lets Super Org decline even an explicit group request, keeping FIFO and telling the caller why', async () => {
+  const { h, call, progress, assess, send, p } = await setup()
+  const gate = Promise.withResolvers<void>()
+  assess.mockImplementationOnce(async () => { await gate.promise; return { reason: 'plan', publicSummary: 'never send' } })
+  const request = { ...progress, body: { summary: '下周再开始', notify: 'group' } }
+  expect(call(request)).toMatchObject({ business: { state: 'applied', currentStatus: 'todo' },
+    groupDelivery: { state: 'queued', reason: 'assessing' } })
+  const channel = h.runtime.projectChannels.forNotice(p, undefined, 'dingtalk')!
+  h.runtime.communication.notify({ id: 'next', kind: 'notice', text: 'later', channel })
+  try {
+    await vi.waitFor(() => expect(assess).toHaveBeenCalledTimes(1))
+    expect(send).not.toHaveBeenCalled()
+    expect(h.runtime.store.receipts.firstInConversation(channel)).toMatchObject({ composing: true, text: '' })
+  } finally { gate.resolve() }
+  await h.runtime.idle()
+  expect(send.mock.calls.map(([msg]) => msg.text)).toEqual(['later'])
+  expect(call(request)).toMatchObject({ groupDelivery: { state: 'not_required', reason: 'plan' } })
+  expect(call({ action: 'inbox', after: 0 })).toMatchObject({ events: [
+    { type: 'progress.applied' }, { type: 'group.decision', groupDelivery: { reason: 'plan' } },
+  ] })
+})
+
+it('assesses only the current report and previous public summaries and suppresses repeated facts across both inputs', async () => {
+  const { h, call, progress, message, task, propose, assess, send } = await setup()
+  const hidden = { ...progress, body: { summary: 'private detail', notify: 'private' } }
+  expect(call(hidden)).toMatchObject({ groupDelivery: { reason: 'private' } })
+  const natural = { ...proposed, taskId: task().id, summary: '10/12 已通过。', blocker: '等 GPU' }
+  propose.mockResolvedValue(natural)
+  assess.mockResolvedValueOnce({ reason: 'blocked', publicSummary: '首轮剩两项等待 GPU。' })
+  call(message)
+  await h.runtime.idle()
+  expect(call(message)).toMatchObject({ groupDelivery: { state: 'accepted', reason: 'blocked' } })
+  expect(send.mock.calls[0]![0].text).toContain('首轮剩两项等待 GPU。')
+  expect(send.mock.calls[0]![0].text).not.toContain('10/12')
+  const repeat = { ...progress, requestKey: 'another', body: { summary: natural.summary, blocker: natural.blocker } }
+  call(repeat)
+  const daily = { ...progress, requestKey: 'daily', body: { summary: '今天校对了记录。' } }
+  assess.mockResolvedValueOnce({ reason: 'routine', publicSummary: '' })
+  call(daily)
+  await h.runtime.idle()
+  expect(call(repeat)).toMatchObject({ groupDelivery: { reason: 'duplicate', state: 'not_required' } })
+  expect(call(daily)).toMatchObject({ groupDelivery: { reason: 'routine' } })
+  expect(assess).toHaveBeenCalledTimes(2)
+  expect(assess.mock.calls[1]![0]).toContain('首轮剩两项等待 GPU。')
+  expect(JSON.stringify(assess.mock.calls)).not.toMatch(/private detail|Unrelated/u)
+  expect(task().progress).toHaveLength(4)
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+it('honors a natural language privacy instruction before the notification decision', async () => {
+  const { h, call, task, propose, assess, send } = await setup()
+  propose.mockResolvedValue({ ...proposed, taskId: task().id, private: true })
+  const request = automatic('首批实验完成，只登记，别发群。')
+  call(request)
+  await h.runtime.idle()
+  expect(call(request)).toMatchObject({ business: { state: 'applied' }, groupDelivery: { state: 'not_required', reason: 'private' } })
+  expect(assess).not.toHaveBeenCalled()
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('keeps progress without broadcasting raw facts if the planner fails or returns unsafe content', async () => {
+  const { h, call, progress, task, assess, send } = await setup()
+  assess.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce({ reason: 'help', publicSummary: 'https://example.org' })
+  for (const requestKey of ['failure', 'secret']) {
+    const request = { ...progress, requestKey, body: { summary: '测试数据' } }
+    call(request)
+    await h.runtime.idle()
+    expect(call(request)).toMatchObject({ business: { state: 'applied' }, groupDelivery: { state: 'failed', reason: 'assessment_failed' } })
+  }
+  expect(task().progress).toHaveLength(2)
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('checks ownership again after the notification decision and discards stale summaries', async () => {
+  const { h, call, progress, assess, send, task, change } = await setup()
+  assess.mockImplementationOnce(async () => {
+    change({ kind: 'task', id: task().id, value: { title: task().title, ownerId: null, status: 'in-progress' } })
+    return { reason: 'started', publicSummary: '实验已经开始' }
+  })
+  const { operationId } = call(progress) as { operationId: string }
+  await h.runtime.idle()
+  expect(call({ action: 'operation', operationId })).toMatchObject({ groupDelivery: { state: 'not_required', reason: 'stale' } })
   expect(send).not.toHaveBeenCalled()
 })

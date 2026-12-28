@@ -3,6 +3,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { z } from 'zod'
 import { interpretMemberMessage } from './member-message.ts'
+import { progressNoticeId, type ProgressDecision } from './progress-notice.ts'
 import { routeMemberMessage } from './member-routing.ts'
 import type { EffectPayloads } from './effects.ts'
 import { KV } from '../kv.ts'
@@ -45,8 +46,14 @@ type Submission = Extract<z.output<typeof command>, { action: 'progress' }>
 type Message = Extract<z.output<typeof command>, { action: 'message' }>
 type Host = Pick<Runtime, 'store' | 'projectChannels' | 'communication' | 'effects' | 'projectPlanning' | 'lifetime'>
 type Operation = {
-  operationId: string; projectId: string; notificationId?: string; unavailable: boolean
+  operationId: string; projectId: string; notificationId?: string; unavailable: boolean; skip?: 'private' | 'no_scope'
   business: { state: 'applied'; taskId: string; progressId: string; previousStatus: string; currentStatus: string; projectRevision: number }
+}
+const noticeReasons: Record<ProgressDecision['reason'] | 'no_scope' | 'assessing' | 'unavailable', string> = {
+  started: '任务已实际开工', milestone: '有关键成果', blocked: '出现新的阻塞', resolved: '阻塞已解除', help: '需要团队协助',
+  routine: '属于日常进展', plan: '属于后续计划', duplicate: '近期已有相同通知', private: '此次上报限制了群分享',
+  no_scope: '当前授权不含群通知', stale: '项目、群绑定或任务状态已变化', assessment_failed: '未能安全生成群摘要',
+  assessing: 'Super Org 正在判断是否通知项目群', unavailable: '未找到可用的钉钉项目群',
 }
 /** Safe, stable error code returned to the external client. */
 export class MemberApiError extends Error {
@@ -96,6 +103,12 @@ function initialize(store: Store) {
       kind TEXT NOT NULL, UNIQUE(operation, kind)
     );
     CREATE INDEX IF NOT EXISTS member_inbox_agent ON member_inbox(agent, seq);
+    CREATE TRIGGER IF NOT EXISTS member_notice_withdrawn AFTER DELETE ON outbox
+    WHEN OLD.value ->> '$.composing' = 1
+    BEGIN
+      INSERT OR IGNORE INTO member_inbox(agent, operation, kind)
+        SELECT agent, id, 'group.decision' FROM member_operation WHERE notice = OLD.id;
+    END;
     CREATE TRIGGER IF NOT EXISTS member_delivery AFTER UPDATE OF value ON outbox
     WHEN NEW.value ->> '$.status' IN ('sent', 'dropped') AND OLD.value ->> '$.status' = 'pending'
     BEGIN
@@ -233,21 +246,19 @@ export class MemberApi {
     })
     const updated = store.get(KV.projects.project(project.id))!
     const current = updated.tasks.find(item => item.id === task.id)!
-    const publish = notify !== 'private' && grant.scopes.includes('group:notify')
-    const channel = publish ? projectChannels.forNotice(updated, undefined, 'dingtalk') : undefined
-    const notificationId = channel ? `member-progress-${operationId}` : undefined
-    const result: Operation = { operationId, projectId: project.id, notificationId, unavailable: publish && !channel,
+    const skip = notify === 'private' ? 'private' : !grant.scopes.includes('group:notify') ? 'no_scope' : undefined
+    const channel = skip ? undefined : projectChannels.forNotice(updated, undefined, 'dingtalk')
+    const notificationId = channel ? progressNoticeId(operationId) : undefined
+    const result: Operation = { operationId, projectId: project.id, notificationId, skip, unavailable: !skip && !channel,
       business: { state: 'applied', taskId: task.id, progressId: entry.id, previousStatus: task.status,
         currentStatus: current.status, projectRevision: updated.revision } }
     store.db.prepare('UPDATE member_operation SET project = ?, notice = ?, result = ? WHERE id = ?')
       .run(project.id, notificationId ?? null, JSON.stringify(result), operationId)
     store.db.prepare("INSERT INTO member_inbox(agent, operation, kind) VALUES (?, ?, 'progress.applied')").run(grant.agentId, operationId)
     if (channel && notificationId) {
-      const name = entry.author
-      const text = [`「${task.title}」进展同步 · ${name}`, facts.summary,
-        facts.blocker && `阻塞因素 · ${facts.blocker}`, `〔任务 ${task.id.slice(0, 8)}〕`].filter(Boolean).join('\n\n')
-      communication.notify({ id: notificationId, kind: 'notice', channel, format: 'text', text,
-        origin: { projectId: project.id, taskId: task.id } })
+      communication.notify({ id: notificationId, kind: 'notice', channel, format: 'text', text: '',
+        origin: { projectId: project.id, taskId: task.id } },
+      { progressId: entry.id, started: task.status === 'todo' && current.status === 'in-progress' })
     }
     return this.result(JSON.stringify(result), new Map([[project.id, project]]))
   }
@@ -304,7 +315,7 @@ export class MemberApi {
       if (job.intent !== 'apply' || !task || !decision.summary)
         return finish('needs_input', '请确认要更新的本人任务及具体进展。')
       const body = report.parse({ summary: decision.summary, blocker: decision.blocker || undefined,
-        notify: job.notify, workStarted: decision.workStarted, expectedProjectRevision: latest.revision })
+        notify: decision.private ? 'private' : job.notify, workStarted: decision.workStarted, expectedProjectRevision: latest.revision })
       store.atomic(() => this.apply(operationId, current.grant, latest, task, body))
     } catch (error) {
       if (lifetime.aborted) throw error
@@ -322,13 +333,20 @@ export class MemberApi {
         ? `请补充项目名称后重发完整消息。可选项目有${candidates.join('、')}。` : '当前没有可用项目。' }
     }
     if (parsed.business.state !== 'applied') return parsed as { operationId: string; projectId: string; business: { state: string }; reply: string }
-    const { notificationId, unavailable, ...operation } = parsed as Operation
+    const { notificationId, unavailable, skip, ...operation } = parsed as Operation
     const receipt = notificationId ? this.host.store.receipts.get(notificationId) : undefined
-    const state = unavailable ? 'unavailable' : !notificationId ? 'not_required' : receipt?.status === 'sent' ? 'accepted'
+    const composition = notificationId ? this.host.store.get(KV.communication.notice(notificationId)) : undefined
+    const reason = skip ?? (unavailable ? 'unavailable' : composition?.status === 'pending' ? 'assessing' : composition?.reason)
+    const state = unavailable ? 'unavailable' : reason === 'assessment_failed' ? 'failed'
+      : !notificationId || composition?.status === 'withdrawn' ? 'not_required' : receipt?.status === 'sent' ? 'accepted'
       : receipt?.status === 'pending' ? 'queued' : receipt?.dropped?.reason === 'deliveryUnknown' ? 'unknown' : 'failed'
     const message = { unavailable: '未找到可用的钉钉项目群。', not_required: '未请求额外群通知。', accepted: '钉钉已受理群通知。',
       queued: '群通知已排队。', unknown: '群投递结果待核对。', failed: '群通知未送达。' }
-    return { ...operation, groupDelivery: { state, notificationId, channel: notificationId ? 'dingtalk' : undefined },
-      reply: `进展已保存。${message[state]}` }
+    const detail = reason && noticeReasons[reason]
+    const reply = state === 'not_required' && detail ? detail + '，未发群通知。'
+      : reason === 'assessing' ? detail + '。' : reason === 'assessment_failed' ? detail + '，未发送。'
+        : detail && !unavailable ? detail + '。' + message[state] : message[state]
+    return { ...operation, groupDelivery: { state, reason, notificationId, channel: notificationId ? 'dingtalk' : undefined },
+      reply: '进展已保存。' + reply }
   }
 }
