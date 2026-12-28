@@ -7,7 +7,7 @@ import socket
 from pathlib import Path
 
 from flask import Flask, jsonify, request
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 BASE = "/agent/v1"
 
@@ -56,6 +56,32 @@ def create_app(directory=None):
         finally:
             conn.close()
 
+    @app.before_request
+    def allow_upload():
+        if request.endpoint not in ("progress", "messages") or (request.content_length or 0) <= 16384:
+            return
+        if request.content_length > 12 * 1024 * 1024:
+            raise RequestEntityTooLarge()
+        # Authenticate before buffering large request bodies. Commands recheck grants on submission.
+        result, status = call("me")
+        if status != 200:
+            return result, status
+        request.max_content_length = 12 * 1024 * 1024
+
+    def submission():
+        body = request.get_json()
+        if (request.content_length or 0) > 16384:
+            if not isinstance(body, dict) or not body.get("files"):
+                raise RequestEntityTooLarge()
+            facts = {k: v for k, v in body.items() if k != "files"}
+            if len(json.dumps(facts, ensure_ascii=False).encode()) > 16384:
+                raise RequestEntityTooLarge()
+        return body
+
+    @app.get(BASE + "/files/<uuid:file_id>")
+    def file_content(file_id):
+        return call("file", fileId=str(file_id))
+
     @app.get(BASE + "/me")
     def me():
         return call("me")
@@ -80,7 +106,7 @@ def create_app(directory=None):
 
     @app.post(BASE + "/projects/<project>/tasks/<task>/progress")
     def progress(project, task):
-        body = request.get_json()
+        body = submission()
         if not isinstance(body, dict):
             return jsonify(error="invalid_request"), 400
         return call("progress", projectId=project, taskId=task, body=body,
@@ -89,7 +115,7 @@ def create_app(directory=None):
     @app.post(BASE + "/messages")
     @app.post(BASE + "/projects/<project>/messages")
     def messages(project=None):
-        body = request.get_json()
+        body = submission()
         if not isinstance(body, dict):
             return jsonify(error="invalid_request"), 400
         route = {"projectId": project} if project is not None else {}

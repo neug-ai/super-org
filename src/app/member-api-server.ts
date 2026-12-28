@@ -36,7 +36,7 @@ export async function startMemberApi(host: ConstructorParameters<typeof MemberAp
       const chunks: Buffer[] = []
       for await (const chunk of req) {
         size += chunk.length
-        if (size > 32_768) return respond(413, { error: 'too_large' })
+        if (size > 12 * 1024 * 1024 + 32_768) return respond(413, { error: 'too_large' })
         chunks.push(chunk)
       }
       let input: unknown

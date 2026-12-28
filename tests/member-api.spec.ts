@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
+import { readProgressFile, readProgressFileText } from '../src/app/progress-files.ts'
 import { MemberApi } from '../src/app/member-api.ts'
 import { ProjectChange, ProjectInput, Projects } from '../src/app/projects.ts'
 import type { SourceDelivery } from '../src/sources/kind.ts'
@@ -451,4 +452,68 @@ it('checks ownership again after the notification decision and discards stale su
   await h.runtime.idle()
   expect(call({ action: 'operation', operationId })).toMatchObject({ groupDelivery: { state: 'not_required', reason: 'stale' } })
   expect(send).not.toHaveBeenCalled()
+})
+
+function upload(name = '研究报告.html', html = '<h1>研究结果</h1><script>privateScript()</script>') {
+  return { name, sha256: createHash('sha256').update(html).digest('hex'), base64: Buffer.from(html).toString('base64') }
+}
+
+it('binds exact bytes to progress after routing without sending them to the planner or the group', async () => {
+  const { h, call, message, task, propose, send, assess, p, authorize, grant } = await setup()
+  const { store } = h.runtime
+  propose.mockResolvedValue({ ...proposed, taskId: task().id })
+  const file = upload()
+  const request = { ...message, projectId: undefined, body: { ...message.body, files: [file] } }
+  expect(call(request)).toMatchObject({ business: { state: 'queued' } })
+  const row = store.db.prepare('SELECT id FROM progress_file').get()!
+  const query = { action: 'file', fileId: String(row.id) }
+  expect(() => call(query)).toThrow('not_found')
+  expect(JSON.stringify(store.db.prepare("SELECT * FROM effect WHERE kind = 'member-message'").all())).not.toContain(file.base64)
+  await h.runtime.idle()
+  const entry = task().progress![0]!
+  const ref = entry.files![0]!
+  expect(ref).toEqual({ name: file.name, fileId: query.fileId, size: Buffer.from(file.base64, 'base64').length, sha256: file.sha256 })
+  expect(call(request)).toMatchObject({ business: { state: 'applied', files: [ref] } })
+  expect(call(query)).toEqual({ ...ref, base64: file.base64 })
+  const location = { projectId: p.id, taskId: task().id, progressId: entry.id, fileId: ref.fileId }
+  expect(readProgressFile(store, { ...location, taskId: 'wrong' })).toBeUndefined()
+  expect(await readProgressFileText(store, location, new AbortController().signal)).toEqual({ text: '研究结果', partial: true })
+  expect(send).toHaveBeenCalledTimes(1)
+  const external = JSON.stringify([send.mock.calls, propose.mock.calls, assess.mock.calls])
+  for (const value of [file.name, file.base64, 'privateScript']) expect(external).not.toContain(value)
+  expect(() => call({ ...request, body: { ...request.body, files: [upload(file.name, 'new')] } })).toThrow('idempotency_conflict')
+  authorize([{ ...grant, agentId: randomUUID() }])
+  expect(() => call(query)).toThrow('not_found')
+  authorize([{ ...grant, scopes: ['progress:write'] }])
+  expect(() => call(query)).toThrow('scope_required')
+  authorize([grant])
+  store.db.prepare("UPDATE progress_file SET bytes = zeroblob(length(bytes))").run()
+  expect(() => call(query)).toThrow('attachment_integrity')
+})
+
+it('validates all uploads before committing a direct report and rolls back invalid submissions', async () => {
+  const { h, call, progress, task, message } = await setup()
+  const file = upload()
+  const submit = (files: object[]) => call({ ...progress, body: { ...progress.body, notify: 'private', files } })
+  for (const invalid of [upload('../test.html'), upload('x.sh'), upload('.env'), { ...file, base64: '!!!!' },
+    { ...file, sha256: 'a'.repeat(64) }, { ...file, fileId: randomUUID() }]) expect(() => submit([invalid])).toThrow()
+  expect(() => submit([file, file])).toThrow('invalid_attachment')
+  expect(() => submit([file, upload('big.md', 'a'.repeat(8 * 1024 * 1024))])).toThrow('invalid_attachment')
+  expect(() => call({ ...message, body: { text: 'ask', files: [file] } })).toThrow('progress_required')
+  expect(task().progress ?? []).toEqual([])
+  expect(h.runtime.store.db.prepare('SELECT count(*) AS n FROM progress_file').get()?.n).toBe(0)
+  expect(submit([file, upload('notes.md', 'notes')])).toMatchObject({ business: { files: [{ name: file.name }, { name: 'notes.md' }] } })
+  expect(task().progress).toHaveLength(1)
+})
+
+it('discards staged bytes if access is revoked while the planner is running', async () => {
+  const { h, call, message, task, propose, authorize } = await setup()
+  propose.mockImplementation(async () => {
+    authorize([])
+    return { ...proposed, taskId: task().id }
+  })
+  call({ ...message, body: { ...message.body, files: [upload()] } })
+  await h.runtime.idle()
+  expect(task().progress ?? []).toEqual([])
+  expect(h.runtime.store.db.prepare('SELECT count(*) AS n FROM progress_file').get()?.n).toBe(0)
 })

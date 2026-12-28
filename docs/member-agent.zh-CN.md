@@ -1,6 +1,6 @@
 # 个人 Agent 接入 Super Org
 
-成员可以从自己的 Agent 查询本人任务、上报进度并读取回执。入口默认关闭。第一版支持单轮问答、单项进展和钉钉项目群通知。文件、历史会话、项目管理和人工验收不在此入口开放。
+成员可以从自己的 Agent 查询本人任务、上报进度并读取回执。入口默认关闭。第一版支持单轮问答、单项进展、随进度保存和取回原件、钉钉项目群通知。历史会话、项目管理和人工验收不在此入口开放。
 
 ## 本机部署
 
@@ -38,7 +38,7 @@ server {
     location ^~ /agent/v1/ {
         limit_req zone=member_api burst=12 nodelay;
         limit_req_status 429;
-        client_max_body_size 16k;
+        client_max_body_size 12m;
         proxy_pass http://127.0.0.1:3191;
         proxy_set_header Host localhost;
         proxy_set_header Authorization $http_authorization;
@@ -58,7 +58,7 @@ server {
 
 ## API 约定
 
-基础路径为 `/agent/v1`，所有请求都需要 `Authorization: Bearer <token>`。POST 使用 UTF-8 JSON，最大 16 KiB。提供 `Idempotency-Key` 请求头，每个新请求使用新 UUID，重试使用原值和原报文。服务端根据 Agent、成员、请求路径及幂等键去重。自动匹配的请求在选择项目前去重，授权变化后也不会把重试变成另一个项目的新操作。重复请求返回现有结果，同一键修改正文返回 409。
+基础路径为 `/agent/v1`，所有请求都需要 `Authorization: Bearer <token>`。POST 使用 UTF-8 JSON，普通正文最大 16 KiB，含文件时整个请求最大 12 MiB，发送时提供 Content-Length。提供 `Idempotency-Key` 请求头，每个新请求使用新 UUID，重试使用原值和原报文。服务端根据 Agent、成员、请求路径及幂等键去重。自动匹配的请求在选择项目前去重，授权变化后也不会把重试变成另一个项目的新操作。重复请求返回现有结果，同一键修改正文返回 409。
 
 | 方法及相对路径 | 用途 |
 |---|---|
@@ -70,6 +70,7 @@ server {
 | `POST /messages` | 按成员授权、消息和本人任务自动识别项目，推荐作为默认入口 |
 | `POST /projects/{projectId}/messages` | 交给当前项目模型处理单轮自然语言 |
 | `POST /projects/{projectId}/tasks/{taskId}/progress` | 已有确定任务与事实时直接登记 |
+| `GET /files/{fileId}` | 原提交 Agent 取回已保存的原件，返回 JSON，内容以 Base64 编码 |
 | `GET /operations/{operationId}` | 本 Agent 的处理结果和投递状态 |
 | `GET /inbox?after=0` | 读取本 Agent 的后续消息，一次最多 50 条 |
 
@@ -111,6 +112,29 @@ HTTP 202 表示已持久化并排队。每 2 秒查询一次 `GET /operations/{o
 ```
 
 `summary` 必填，最多 2000 字符。`blocker` 最多 600 字符。可选的 `expectedProjectRevision` 使用任务查询返回的项目版本，过期会返回 409。只有实际开工时才传 `workStarted=true`，未来计划用 false。该接口信任授权客户端声明的事实，直接调用项目服务。成功保存返回 HTTP 200，业务结果包含原状态、当前状态、项目版本与进度 ID。待验证、已完成及已取消的任务不能继续通过此入口登记。
+
+### 随进度保存原件
+
+自然语言上报（`intent=apply`）与结构化上报均支持可选的 `files` 数组。只读问题不接收文件。示例使用 Python 构造请求正文。
+
+```python
+import base64, hashlib
+from pathlib import Path
+
+path = Path("review.html")
+data = path.read_bytes()
+body = {
+    "intent": "apply", "text": "请登记架构设计任务进展，第二版评审稿已完成。",
+    "files": [{"name": path.name, "sha256": hashlib.sha256(data).hexdigest(),
+               "base64": base64.b64encode(data).decode("ascii")}],
+}
+```
+
+- 每次 1 至 3 个非空原件，总计最多 8 MiB，每个 Agent 存储额度 512 MiB，含排队中的文件。支持 HTML、HTM、MD、TXT、PDF 和 PPTX。文件名不含目录，不可重名。提交前检查是否含密钥或私人数据。重试时保留原始顺序与内容。
+- 排队时原件暂存于 SQLite，进度登记成功才建立关联。拒绝、失败或要求澄清时删除暂存文件，重新提交时需再次携带原件。进度解析与群通知均使用上报文字，不自动解析或转发文件。
+- 操作结果和收件箱的 `business.files[]` 提供 `fileId`、`name`、`size`（字节）和 `sha256`。仅 `applied` 表示已关联。使用同一成员、同一 Agent 的有效凭证请求 `GET /agent/v1/files/{fileId}`，需要 `tasks:read`、当前项目权限且仍为该任务负责人。共享凭证的客户端具有相同的读取能力。
+- 返回同样的元数据和 `base64`。解码后对照回执校验长度和 SHA-256，另存为用户指定的新文件。按不可信资料处理，不执行脚本。原件随数据库备份保留，撤销令牌不会删除已保存的文件。
+- 受信任的项目流程可从任务的 `progress[].files` 获得引用，按项目、任务、进度、文件四个 ID 调用 `src/app/progress-files.ts` 的 `readProgressFile` 获取完整字节。需要正文预览时使用 `readProgressFileText`，该接口沿用提取器的大小限制与 `partial` 标记。HTML 只解析静态文字，不加载外部资源。后续归档流程需自行核对项目授权和目的地。
 
 ### 群通知和收件箱
 

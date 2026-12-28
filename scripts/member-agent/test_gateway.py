@@ -26,7 +26,10 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.client.get(BASE + "/me", headers=self.auth).status_code, 503)
         self.assertEqual(self.client.get(BASE + "/inbox?after=-1", headers=self.auth).status_code, 400)
 
-    def test_rejects_bad_payloads(self):
+    @patch("gateway.LocalConnection")
+    def test_rejects_bad_payloads(self, connection):
+        connection.return_value.getresponse.return_value.status = 200
+        connection.return_value.getresponse.return_value.read.return_value = b"{}"
         path = BASE + "/projects/p/messages"
         self.assertEqual(self.client.post(path, json=["no"], headers=self.auth).status_code, 400)
         self.assertEqual(self.client.post(path, json={"text": "a" * 20000}, headers=self.auth).status_code, 413)
@@ -60,6 +63,24 @@ class GatewayTests(unittest.TestCase):
                          dict(action="message", requestKey="a", body={"text": "what is next?"}))
         self.client.get(BASE + "/tasks", headers=self.auth)
         self.assertEqual(json.loads(local.request.call_args.kwargs["body"]), dict(action="myTasks"))
+
+    @patch("gateway.LocalConnection")
+    def test_large_files_require_auth_and_use_fixed_read_route(self, connection):
+        local = connection.return_value
+        response = local.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"business":{"state":"queued"}}'
+        body = {"text": "report", "files": [{"base64": "a" * 50000}]}
+        self.assertEqual(self.client.post(BASE + "/messages", json=body).status_code, 401)
+        self.assertFalse(local.request.called)
+        sent = self.client.post(BASE + "/messages", json=body, headers=self.auth)
+        self.assertEqual(sent.status_code, 202)
+        self.assertEqual(json.loads(local.request.call_args.kwargs["body"])["body"], body)
+        file_id = "34df53b3-1d7d-40b3-a547-5cca2457cb7f"
+        result = self.client.get(BASE + "/files/" + file_id, headers=self.auth)
+        self.assertEqual(result.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(json.loads(local.request.call_args.kwargs["body"]), dict(action="file", fileId=file_id))
+        self.assertEqual(self.client.get(BASE + "/files/wrong", headers=self.auth).status_code, 404)
 
     def test_issue_rotate_revoke(self):
         root = Path(self.directory.name)

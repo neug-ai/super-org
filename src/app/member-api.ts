@@ -2,6 +2,7 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { z } from 'zod'
+import { initProgressFiles, progressFiles, progressUploads, readProgressFile, stageProgressFiles, type ProgressFile } from './progress-files.ts'
 import { interpretMemberMessage } from './member-message.ts'
 import { progressNoticeId, type ProgressDecision } from './progress-notice.ts'
 import { routeMemberMessage } from './member-routing.ts'
@@ -37,8 +38,9 @@ const command = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('myTasks') }),
   z.strictObject({ action: z.literal('tasks'), projectId: id, taskId: id.optional() }),
   z.strictObject({ action: z.literal('progress'), projectId: id, taskId: id,
-    requestKey, body: report }),
-  z.strictObject({ action: z.literal('message'), projectId: id.optional(), requestKey, body: message }),
+    requestKey, body: report.extend({ files: progressUploads }) }),
+  z.strictObject({ action: z.literal('message'), projectId: id.optional(), requestKey, body: message.extend({ files: progressUploads }) }),
+  z.strictObject({ action: z.literal('file'), fileId: z.uuid() }),
   z.strictObject({ action: z.literal('operation'), operationId: z.uuid() }),
   z.strictObject({ action: z.literal('inbox'), after: z.number().int().nonnegative().safe() }),
 ])
@@ -47,7 +49,7 @@ type Message = Extract<z.output<typeof command>, { action: 'message' }>
 type Host = Pick<Runtime, 'store' | 'projectChannels' | 'communication' | 'effects' | 'projectPlanning' | 'lifetime'>
 type Operation = {
   operationId: string; projectId: string; notificationId?: string; unavailable: boolean; skip?: 'private' | 'no_scope'
-  business: { state: 'applied'; taskId: string; progressId: string; previousStatus: string; currentStatus: string; projectRevision: number }
+  business: { state: 'applied'; taskId: string; progressId: string; previousStatus: string; currentStatus: string; projectRevision: number; files?: ProgressFile[] }
 }
 const noticeReasons: Record<ProgressDecision['reason'] | 'no_scope' | 'assessing' | 'unavailable', string> = {
   started: '任务已实际开工', milestone: '有关键成果', blocked: '出现新的阻塞', resolved: '阻塞已解除', help: '需要团队协助',
@@ -125,6 +127,7 @@ export class MemberApi {
   constructor(private readonly host: Host, private readonly file: string, concurrency = 3) {
     this.projects = new Projects(host.store)
     initialize(host.store)
+    initProgressFiles(host.store)
     host.effects.handle('member-message', (job, operationId) => this.process(operationId, job), {
       orderedBy: 'memberId', limit: () => host.store.settings().paused ? 0 : concurrency,
     })
@@ -163,6 +166,21 @@ export class MemberApi {
         tasks: p.tasks.filter(t => t.ownerId === member.id).map(({ id, title, status, dueDate }) => ({ id, title, status, dueDate })),
       })) }
     }
+    if (request.action === 'file') {
+      if (!grant.scopes.includes('tasks:read')) throw new MemberApiError(403, 'scope_required')
+      const row = store.db.prepare(`SELECT o.project, o.result FROM member_operation o
+        JOIN progress_file f ON f.operation = o.id WHERE f.id = ? AND o.agent = ? AND o.member = ?`)
+        .get(request.fileId, grant.agentId, member.id)
+      const project = row && projects.get(String(row.project))
+      if (!row || !project) throw new MemberApiError(404, 'not_found')
+      const { business } = JSON.parse(String(row.result)) as Operation
+      if (business.state !== 'applied' || !project.tasks.some(t => t.id === business.taskId && t.ownerId === member.id))
+        throw new MemberApiError(404, 'not_found')
+      const original = readProgressFile(store, { projectId: project.id, taskId: business.taskId,
+        progressId: business.progressId, fileId: request.fileId })
+      if (!original) throw new MemberApiError(404, 'not_found')
+      return { ...original.file, base64: original.bytes.toString('base64') }
+    }
     if (request.action === 'inbox') {
       const events = store.db.prepare(`SELECT i.seq, i.kind, o.result FROM member_inbox i
         JOIN member_operation o ON o.id = i.operation WHERE i.agent = ? AND o.member = ? AND i.seq > ?
@@ -182,6 +200,7 @@ export class MemberApi {
         request.body.intent === 'apply' && !grant.scopes.includes('progress:write') ||
         request.body.notify === 'group' && !grant.scopes.includes('group:notify'))
         throw new MemberApiError(403, 'scope_required')
+      if (request.body.files && request.body.intent !== 'apply') throw new MemberApiError(400, 'progress_required')
       if (!projects.size) throw new MemberApiError(403, 'no_authorized_projects')
       const selected = request.projectId ? projects.get(request.projectId) : undefined
       if (request.projectId && !selected) throw new MemberApiError(404, 'not_found')
@@ -226,23 +245,29 @@ export class MemberApi {
     const pending = { operationId, projectId, business: { state: 'queued' }, reply: '已提交给项目 Agent。' }
     store.db.prepare('INSERT INTO member_operation(id, agent, member, project, dedupe, fingerprint, result) VALUES (?,?,?,?,?,?,?)')
       .run(operationId, grant.agentId, grant.memberId, projectId ?? '', dedupe, fingerprint, JSON.stringify(pending))
+    const failure = stageProgressFiles(store, operationId, grant.agentId, request.body.files)
+    if (failure) throw new MemberApiError(failure === 'attachment_quota' ? 413 : 400, failure)
     if (request.action === 'message') {
-      effects.enqueue('member-message', operationId, { ...request.body, memberId: grant.memberId, credential: hash(grant.digest).toString('hex'),
+      const { files: _files, ...message } = request.body
+      effects.enqueue('member-message', operationId, { ...message, memberId: grant.memberId, credential: hash(grant.digest).toString('hex'),
         routeScope: projectId ? undefined : routeScope(projects, grant.memberId) })
       return pending
     }
-    return this.apply(operationId, grant, projects.get(request.projectId)!, task!, request.body)
+    const { files: _files, ...facts } = request.body
+    return this.apply(operationId, grant, projects.get(request.projectId)!, task!, facts)
   }
 
-  private apply(operationId: string, grant: Grant, project: Project, task: ProjectTask, body: Submission['body']) {
+  private apply(operationId: string, grant: Grant, project: Project, task: ProjectTask, body: z.output<typeof report>) {
     const { store, projectChannels, communication } = this.host
     const { notify, expectedProjectRevision, ...facts } = body
     if (expectedProjectRevision !== undefined && expectedProjectRevision !== project.revision)
       throw new MemberApiError(409, 'revision_conflict')
     if (project.status === 'completed' || !['todo', 'in-progress'].includes(task.status))
       throw new MemberApiError(409, 'not_open')
+    const files = progressFiles(store, operationId)
+    const attachments = files.length ? { files } : {}
     const entry = this.projects.recordProgress(project.id, task.id, facts, {
-      actorId: grant.memberId, source: 'member-api', messageId: operationId,
+      actorId: grant.memberId, source: 'member-api', messageId: operationId, ...attachments,
     })
     const updated = store.get(KV.projects.project(project.id))!
     const current = updated.tasks.find(item => item.id === task.id)!
@@ -251,7 +276,7 @@ export class MemberApi {
     const notificationId = channel ? progressNoticeId(operationId) : undefined
     const result: Operation = { operationId, projectId: project.id, notificationId, skip, unavailable: !skip && !channel,
       business: { state: 'applied', taskId: task.id, progressId: entry.id, previousStatus: task.status,
-        currentStatus: current.status, projectRevision: updated.revision } }
+        currentStatus: current.status, projectRevision: updated.revision, ...attachments } }
     store.db.prepare('UPDATE member_operation SET project = ?, notice = ?, result = ? WHERE id = ?')
       .run(project.id, notificationId ?? null, JSON.stringify(result), operationId)
     store.db.prepare("INSERT INTO member_inbox(agent, operation, kind) VALUES (?, ?, 'progress.applied')").run(grant.agentId, operationId)
@@ -283,6 +308,7 @@ export class MemberApi {
       return { grant, projects }
     }
     const finish = (state: string, reply: string) => store.atomic(() => {
+      store.db.prepare('DELETE FROM progress_file WHERE operation = ?').run(operationId)
       const data = { operationId, projectId, business: { state }, reply }
       store.db.prepare('UPDATE member_operation SET project = ?, result = ? WHERE id = ?').run(projectId ?? '', JSON.stringify(data), operationId)
       store.db.prepare("INSERT INTO member_inbox(agent, operation, kind) VALUES (?, ?, 'message.result')").run(row.agent!, operationId)
