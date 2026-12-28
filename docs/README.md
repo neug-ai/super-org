@@ -2,6 +2,7 @@
 
 - [项目协作指南](project-guide.zh-CN.md)说明团队从讨论、开工、跟进到人工验收的操作。
 - [部署与运维](deployment.zh-CN.md)说明启动、配置、升级和数据迁移。
+- [个人 Agent 接入](member-agent.zh-CN.md)说明授权、Flask API、进度上报、群消息和回执。
 - [架构设计](architecture.zh-CN.md)定义项目模型、有序事件处理及读取和执行边界。
 - [事件配置](events/README.zh-CN.md)收录默认 JSON、各事件行为、项目工具和推进记录。
 - [事件源适配](source-adapters.zh-CN.md)说明 GitHub、钉钉、飞书和本地请求如何接入，以及怎样扩展新的来源。

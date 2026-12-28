@@ -10,6 +10,7 @@ import { networkInterfaces } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { lockSync } from 'proper-lockfile'
 import { z } from 'zod'
+import { startMemberApi } from './app/member-api-server.ts'
 import { Runtime } from './app/runtime.ts'
 import { projectHttpServer, type ProjectPublicAccess } from './app/http.ts'
 import { projectPreviewOptions, watchProjectPreview } from './app/project-preview.ts'
@@ -313,6 +314,11 @@ async function main(): Promise<void> {
         github: { ...policy.sources.github, allowed } } }, runtime.store.blockRevision('policy'), 'sync')
     }
     await harness.listen()
+    const memberApiDir = process.env.SUPERAGENT_MEMBER_API_DIR?.trim()
+    if (memberApiDir) {
+      await startMemberApi(runtime, memberApiDir)
+      log('member_api_ready')
+    }
     if (preview) closePreview = watchProjectPreview(runtime.store, port, preview, log)
     if (remoteReview) {
       const server = reviewServer = projectHttpServer(runtime.store, remoteReview.port, remoteReview.address, {

@@ -13,6 +13,7 @@ import type { ProjectActionMessage } from './project-actions.ts'
 
 export interface EffectPayloads {
   'project-issue-sync': { id: string }
+  'member-message': { credential: string; text: string; taskId?: string; intent: 'ask' | 'apply'; notify: 'private' | 'auto' | 'group' }
   'message-compose': { id: string }
   'project-events': Record<string, never>
   'project-agent': { runId: string }

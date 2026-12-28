@@ -469,6 +469,7 @@ const TEXT = {
   'project.result': ['交付与验收', 'Delivery and acceptance'],
   'project.noReport': ['工单产生报告后会显示在这里。', 'The ticket report appears here when available.'],
   'project.requestReview': ['进入待验证', 'Move to review'],
+  'health.member-message': ['个人 Agent 消息', 'Member agent messages'],
   'health.message-compose': ['通知摘要与排版', 'Notification composition'],
   'project.submitDelivery': ['提交结果', 'Submit result'],
   'project.rejectDelivery': ['退回修改', 'Request changes'],

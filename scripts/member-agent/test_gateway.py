@@ -1,0 +1,70 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from gateway import BASE, create_app
+
+
+class GatewayTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.client = create_app(self.directory.name).test_client()
+        self.auth = {"Authorization": "Bearer " + secrets.token_urlsafe(32)}
+
+    def test_no_management_or_fallback_routes(self):
+        for path in ["/", "/orchestrator/projects", BASE + "/admin", BASE + "/projects/a/tasks/b/reviews"]:
+            self.assertEqual(self.client.get(path, headers=self.auth).status_code, 404)
+        self.assertEqual(self.client.get(BASE + "/me?key=invalid").status_code, 401)
+        self.assertEqual(self.client.get(BASE + "/me", headers=self.auth).status_code, 503)
+        self.assertEqual(self.client.get(BASE + "/inbox?after=-1", headers=self.auth).status_code, 400)
+
+    def test_rejects_bad_payloads(self):
+        path = BASE + "/projects/p/messages"
+        self.assertEqual(self.client.post(path, json=["no"], headers=self.auth).status_code, 400)
+        self.assertEqual(self.client.post(path, json={"text": "a" * 20000}, headers=self.auth).status_code, 413)
+        self.assertEqual(self.client.post(path, data="bad", headers=self.auth).status_code, 415)
+
+    @patch("gateway.LocalConnection")
+    def test_gateway_forwards_only_fixed_commands(self, connection):
+        local = connection.return_value
+        response = local.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"business":{"state":"queued"}}'
+        headers = {**self.auth, "X-User": "admin", "Idempotency-Key": "a"}
+        result = self.client.post(BASE + "/projects/p/messages", json={"text": "hi"}, headers=headers)
+        self.assertEqual(result.status_code, 202)
+        self.assertEqual(result.headers["Cache-Control"], "no-store")
+        self.assertEqual(local.request.call_args.args, ("POST", "/"))
+        self.assertNotIn("X-User", local.request.call_args.kwargs["headers"])
+        self.assertEqual(json.loads(local.request.call_args.kwargs["body"]),
+                         dict(action="message", projectId="p", requestKey="a", body={"text": "hi"}))
+
+    def test_issue_rotate_revoke(self):
+        root = Path(self.directory.name)
+        def admin(*args):
+            return subprocess.check_output([sys.executable, str(Path(__file__).with_name("grants.py")), *args],
+                                           env={**os.environ, "SUPERAGENT_MEMBER_API_DIR": str(root)}, text=True).strip()
+        key = root / "one"
+        agent = admin("issue", "--project", "p", "--member", "m", "--name", "test", "--out", str(key))
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        token = key.read_text().strip()
+        expected = hashlib.sha256(token.encode()).hexdigest()
+        self.assertNotIn(token, (root / "grants.json").read_text())
+        self.assertNotIn(expected, admin("list"))
+        self.assertEqual(json.loads((root / "grants.json").read_text())[0]["digest"], expected)
+        self.assertEqual(admin("rotate", "--agent", agent, "--out", str(root / "two")), agent)
+        self.assertNotIn(expected, (root / "grants.json").read_text())
+        admin("revoke", "--agent", agent)
+        self.assertEqual(admin("list"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
