@@ -3,6 +3,8 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { z } from 'zod'
 import { interpretMemberMessage } from './member-message.ts'
+import { routeMemberMessage } from './member-routing.ts'
+import type { EffectPayloads } from './effects.ts'
 import { KV } from '../kv.ts'
 import { isProjectAgent } from './project-member.ts'
 import { Projects, type Project, type ProjectTask } from './projects.ts'
@@ -25,16 +27,17 @@ const report = z.strictObject({
 })
 const message = z.strictObject({
   text: z.string().trim().min(1).max(4000), intent: z.enum(['ask', 'apply']).default('ask'),
-  notify: report.shape.notify, taskId: id.optional(),
+  notify: report.shape.notify, taskId: id.optional(), projectName: z.string().trim().min(1).max(200).optional(),
 })
 const requestKey = z.string().regex(/^[a-zA-Z0-9._:-]{1,128}$/)
 const command = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('me') }),
   z.strictObject({ action: z.literal('projects') }),
+  z.strictObject({ action: z.literal('myTasks') }),
   z.strictObject({ action: z.literal('tasks'), projectId: id, taskId: id.optional() }),
   z.strictObject({ action: z.literal('progress'), projectId: id, taskId: id,
     requestKey, body: report }),
-  z.strictObject({ action: z.literal('message'), projectId: id, requestKey, body: message }),
+  z.strictObject({ action: z.literal('message'), projectId: id.optional(), requestKey, body: message }),
   z.strictObject({ action: z.literal('operation'), operationId: z.uuid() }),
   z.strictObject({ action: z.literal('inbox'), after: z.number().int().nonnegative().safe() }),
 ])
@@ -69,6 +72,12 @@ function authenticate(path: string, authorization: string) {
   return grant
 }
 
+// Pin routing facts across queue delays without invalidating a report for changes to other members' progress.
+function routeScope(projects: Map<string, Project>, memberId: string) {
+  return hash(JSON.stringify([...projects.values()].map(p => [p.id, p.name, p.dingTalkGroup,
+    p.tasks.filter(t => t.ownerId === memberId).map(t => [t.id, t.title])]))).toString('hex')
+}
+
 function visibleTask(task: ProjectTask) {
   const { id, title, status, description, acceptance, dueDate, priority } = task
   return { id, title, status, description, acceptance, dueDate, priority }
@@ -100,12 +109,21 @@ function initialize(store: Store) {
 export class MemberApi {
   private readonly projects: Projects
   private readonly limits = new Map<string, { until: number; count: number; writes: number }>()
-  constructor(private readonly host: Host, private readonly file: string) {
+  constructor(private readonly host: Host, private readonly file: string, concurrency = 3) {
     this.projects = new Projects(host.store)
     initialize(host.store)
     host.effects.handle('member-message', (job, operationId) => this.process(operationId, job), {
-      ordered: true, limit: () => host.store.settings().paused ? 0 : 1,
+      orderedBy: 'memberId', limit: () => host.store.settings().paused ? 0 : concurrency,
     })
+  }
+
+  private authorizedProjects(grant: Grant) {
+    const projects = new Map<string, Project>()
+    for (const projectId of grant.projects) {
+      const project = this.host.store.get(KV.projects.project(projectId))
+      if (project && project.status !== 'archived' && project.memberIds.includes(grant.memberId)) projects.set(project.id, project)
+    }
+    return projects
   }
 
   handle(authorization: string, input: unknown) {
@@ -121,42 +139,50 @@ export class MemberApi {
     const { store } = this.host
     const member = store.get(KV.projects.member(grant.memberId))
     if (!member || isProjectAgent(member)) throw new MemberApiError(403, 'member_unavailable')
-    const projects = new Map<string, Project>()
-    for (const projectId of grant.projects) {
-      const project = store.get(KV.projects.project(projectId))
-      if (project && project.status !== 'archived' && project.memberIds.includes(member.id)) projects.set(project.id, project)
-    }
+    const projects = this.authorizedProjects(grant)
     const list = [...projects.values()].map(({ id, name, status }) => ({ id, name, status }))
     if (request.action === 'me') return { memberId: member.id, memberName: member.name, agentId: grant.agentId,
       agentName: grant.name, expiresAt: grant.expiresAt, scopes: grant.scopes, projects: list }
     if (request.action === 'projects') return { projects: list }
+    if (request.action === 'myTasks') {
+      if (!grant.scopes.includes('tasks:read')) throw new MemberApiError(403, 'scope_required')
+      return { projects: [...projects.values()].map(p => ({ projectId: p.id, projectName: p.name, projectRevision: p.revision,
+        tasks: p.tasks.filter(t => t.ownerId === member.id).map(({ id, title, status, dueDate }) => ({ id, title, status, dueDate })),
+      })) }
+    }
     if (request.action === 'inbox') {
       const events = store.db.prepare(`SELECT i.seq, i.kind, o.result FROM member_inbox i
         JOIN member_operation o ON o.id = i.operation WHERE i.agent = ? AND o.member = ? AND i.seq > ?
-        AND o.project IN (SELECT value FROM json_each(?)) ORDER BY i.seq LIMIT 50`)
+        AND (o.project = '' OR o.project IN (SELECT value FROM json_each(?))) ORDER BY i.seq LIMIT 50`)
         .all(grant.agentId, member.id, request.after, JSON.stringify([...projects.keys()]))
-        .map(row => ({ eventId: String(row.seq), type: row.kind, ...this.result(String(row.result)) }))
+        .map(row => ({ eventId: String(row.seq), type: row.kind, ...this.result(String(row.result), projects) }))
       return { events, nextCursor: events.at(-1)?.eventId ?? String(request.after) }
     }
     if (request.action === 'operation') {
       const row = store.db.prepare('SELECT project, result FROM member_operation WHERE id = ? AND agent = ? AND member = ?')
         .get(request.operationId, grant.agentId, member.id)
-      if (!row || !projects.has(String(row.project))) throw new MemberApiError(404, 'not_found')
-      return this.result(String(row.result))
+      if (!row || row.project && !projects.has(String(row.project))) throw new MemberApiError(404, 'not_found')
+      return this.result(String(row.result), projects)
     }
-    const project = projects.get(request.projectId)
-    if (!project) throw new MemberApiError(404, 'not_found')
-    const tasks = project.tasks.filter(task => task.ownerId === member.id)
     if (request.action === 'message') {
       if (!grant.scopes.includes('messages:send') || !grant.scopes.includes('tasks:read') ||
         request.body.intent === 'apply' && !grant.scopes.includes('progress:write') ||
         request.body.notify === 'group' && !grant.scopes.includes('group:notify'))
         throw new MemberApiError(403, 'scope_required')
-      if (request.body.taskId && !tasks.some(task => task.id === request.body.taskId)) throw new MemberApiError(404, 'not_found')
+      if (!projects.size) throw new MemberApiError(403, 'no_authorized_projects')
+      const selected = request.projectId ? projects.get(request.projectId) : undefined
+      if (request.projectId && !selected) throw new MemberApiError(404, 'not_found')
+      if (selected && request.body.projectName) throw new MemberApiError(400, 'conflicting_project_selectors')
+      const candidates = selected ? [selected] : [...projects.values()]
+      if (request.body.taskId && !candidates.some(p => p.tasks.some(t => t.ownerId === member.id && t.id === request.body.taskId)))
+        throw new MemberApiError(404, 'not_found')
       if (!this.host.projectPlanning) throw new MemberApiError(503, 'planner_unavailable')
       if (++limit.writes > 12) throw new MemberApiError(429, 'rate_limited')
-      return store.atomic(() => this.submit(grant, request, project))
+      return store.atomic(() => this.submit(grant, request, projects))
     }
+    const project = projects.get(request.projectId)
+    if (!project) throw new MemberApiError(404, 'not_found')
+    const tasks = project.tasks.filter(task => task.ownerId === member.id)
     const task = tasks.find(item => item.id === request.taskId)
     if (request.action === 'tasks') {
       if (!grant.scopes.includes('tasks:read')) throw new MemberApiError(403, 'scope_required')
@@ -168,27 +194,31 @@ export class MemberApi {
       throw new MemberApiError(403, 'scope_required')
     if (!task) throw new MemberApiError(404, 'not_found')
     if (++limit.writes > 12) throw new MemberApiError(429, 'rate_limited')
-    return store.atomic(() => this.submit(grant, request, project, task))
+    return store.atomic(() => this.submit(grant, request, projects, task))
   }
 
-  private submit(grant: Grant, request: Submission | Message, project: Project, task?: ProjectTask) {
+  private submit(grant: Grant, request: Submission | Message, projects: Map<string, Project>, task?: ProjectTask) {
     const { store, effects } = this.host
-    const dedupe = hash(JSON.stringify([grant.agentId, grant.memberId, project.id, request.action, task?.id, request.requestKey])).toString('hex')
+    // An unscoped request keeps its identity even if a retry would resolve to another project.
+    const projectId = request.projectId
+    const dedupe = hash(JSON.stringify([grant.agentId, grant.memberId, projectId, request.action, task?.id, request.requestKey])).toString('hex')
     const fingerprint = hash(JSON.stringify(request.body)).toString('hex')
-    const prior = store.db.prepare('SELECT fingerprint, result FROM member_operation WHERE dedupe = ?').get(dedupe)
+    const prior = store.db.prepare('SELECT project, fingerprint, result FROM member_operation WHERE dedupe = ?').get(dedupe)
     if (prior) {
+      if (prior.project && !projects.has(String(prior.project))) throw new MemberApiError(404, 'not_found')
       if (prior.fingerprint !== fingerprint) throw new MemberApiError(409, 'idempotency_conflict')
-      return this.result(String(prior.result))
+      return this.result(String(prior.result), projects)
     }
     const operationId = randomUUID()
-    const pending = { operationId, projectId: project.id, business: { state: 'queued' }, reply: '已提交给项目 Agent。' }
+    const pending = { operationId, projectId, business: { state: 'queued' }, reply: '已提交给项目 Agent。' }
     store.db.prepare('INSERT INTO member_operation(id, agent, member, project, dedupe, fingerprint, result) VALUES (?,?,?,?,?,?,?)')
-      .run(operationId, grant.agentId, grant.memberId, project.id, dedupe, fingerprint, JSON.stringify(pending))
+      .run(operationId, grant.agentId, grant.memberId, projectId ?? '', dedupe, fingerprint, JSON.stringify(pending))
     if (request.action === 'message') {
-      effects.enqueue('member-message', operationId, { ...request.body, credential: hash(grant.digest).toString('hex') })
+      effects.enqueue('member-message', operationId, { ...request.body, memberId: grant.memberId, credential: hash(grant.digest).toString('hex'),
+        routeScope: projectId ? undefined : routeScope(projects, grant.memberId) })
       return pending
     }
-    return this.apply(operationId, grant, project, task!, request.body)
+    return this.apply(operationId, grant, projects.get(request.projectId)!, task!, request.body)
   }
 
   private apply(operationId: string, grant: Grant, project: Project, task: ProjectTask, body: Submission['body']) {
@@ -209,8 +239,8 @@ export class MemberApi {
     const result: Operation = { operationId, projectId: project.id, notificationId, unavailable: publish && !channel,
       business: { state: 'applied', taskId: task.id, progressId: entry.id, previousStatus: task.status,
         currentStatus: current.status, projectRevision: updated.revision } }
-    store.db.prepare('UPDATE member_operation SET notice = ?, result = ? WHERE id = ?')
-      .run(notificationId ?? null, JSON.stringify(result), operationId)
+    store.db.prepare('UPDATE member_operation SET project = ?, notice = ?, result = ? WHERE id = ?')
+      .run(project.id, notificationId ?? null, JSON.stringify(result), operationId)
     store.db.prepare("INSERT INTO member_inbox(agent, operation, kind) VALUES (?, ?, 'progress.applied')").run(grant.agentId, operationId)
     if (channel && notificationId) {
       const name = entry.author
@@ -219,56 +249,78 @@ export class MemberApi {
       communication.notify({ id: notificationId, kind: 'notice', channel, format: 'text', text,
         origin: { projectId: project.id, taskId: task.id } })
     }
-    return this.result(JSON.stringify(result))
+    return this.result(JSON.stringify(result), new Map([[project.id, project]]))
   }
 
-  private async process(operationId: string, job: Message['body'] & { credential: string }) {
+  private async process(operationId: string, job: EffectPayloads['member-message']) {
     const { store, projectPlanning, lifetime } = this.host
     const row = store.db.prepare('SELECT * FROM member_operation WHERE id = ?').get(operationId)
     if (!row || JSON.parse(String(row.result)).business.state !== 'queued') return
-    const projectId = String(row.project)
+    let projectId = String(row.project) || undefined
     const authorize = () => {
       const grant = grants(this.file).find(g => g.agentId === row.agent && g.memberId === row.member &&
         hash(g.digest).toString('hex') === job.credential && Date.parse(g.expiresAt) > Date.now())
-      const project = store.get(KV.projects.project(projectId))
       const member = store.get(KV.projects.member(String(row.member)))
-      if (!grant || !grant.projects.includes(projectId) || !project || project.status === 'archived' ||
-          !member || isProjectAgent(member) || !project.memberIds.includes(grant.memberId) ||
+      if (!grant || !member || isProjectAgent(member) ||
           !grant.scopes.includes('messages:send') || !grant.scopes.includes('tasks:read') ||
           job.intent === 'apply' && !grant.scopes.includes('progress:write') ||
           job.notify === 'group' && !grant.scopes.includes('group:notify')) throw new MemberApiError(403, 'scope_required')
-      const tasks = project.tasks.filter(t => t.ownerId === grant.memberId && (!job.taskId || t.id === job.taskId))
-      return { grant, project, tasks }
+      const projects = this.authorizedProjects(grant)
+      if (!projects.size || projectId && !projects.has(projectId)) throw new MemberApiError(403, 'scope_required')
+      if (job.routeScope && routeScope(projects, grant.memberId) !== job.routeScope)
+        throw new MemberApiError(409, 'routing_changed')
+      return { grant, projects }
     }
     const finish = (state: string, reply: string) => store.atomic(() => {
       const data = { operationId, projectId, business: { state }, reply }
-      store.db.prepare('UPDATE member_operation SET result = ? WHERE id = ?').run(JSON.stringify(data), operationId)
+      store.db.prepare('UPDATE member_operation SET project = ?, result = ? WHERE id = ?').run(projectId ?? '', JSON.stringify(data), operationId)
       store.db.prepare("INSERT INTO member_inbox(agent, operation, kind) VALUES (?, ?, 'message.result')").run(row.agent!, operationId)
     })
     try {
-      const { grant, project, tasks } = authorize()
+      let context = authorize()
       if (!projectPlanning) return finish('failed', '项目 Agent 不可用。')
-      const decision = await interpretMemberMessage(projectPlanning.planner, job.text, job.intent, tasks,
-        job.intent === 'apply' && job.notify !== 'private' && grant.scopes.includes('group:notify'), lifetime)
+      const planner = projectPlanning.planner
+      if (!projectId) {
+        projectId = await routeMemberMessage(planner, [...context.projects.values()], context.grant.memberId, job, lifetime)
+        lifetime.throwIfAborted()
+        context = authorize()
+        if (!projectId) return finish('needs_input', '请补充项目名称后重发完整消息。')
+      }
+      const { grant, projects } = context
+      const project = projects.get(projectId)!
+      const own = (p: Project) => p.tasks.filter(t => t.ownerId === grant.memberId && (!job.taskId || t.id === job.taskId))
+      const tasks = own(project)
+      if (job.taskId && !tasks.length) return finish('rejected', '任务已转交或不可用。')
+      const decision = await interpretMemberMessage(planner, job.text, job.intent, tasks,
+        job.intent === 'apply' && job.notify !== 'private' && grant.scopes.includes('group:notify'), lifetime, project.name)
       lifetime.throwIfAborted()
       const current = authorize()
-      if (current.project.revision !== project.revision) return finish('needs_input', '项目已变更，请重新确认任务后再提交。')
+      const latest = current.projects.get(projectId)!
+      if (latest.revision !== project.revision && (latest.status !== project.status || latest.name !== project.name ||
+          latest.dingTalkGroup !== project.dingTalkGroup || JSON.stringify(own(latest)) !== JSON.stringify(tasks)))
+        return finish('needs_input', '项目已变更，请重新确认任务后再提交。')
       if (decision.action !== 'progress') return finish(decision.action, decision.reply)
-      const task = current.tasks.find(t => t.id === decision.taskId)
+      const task = own(latest).find(t => t.id === decision.taskId)
       if (job.intent !== 'apply' || !task || !decision.summary)
         return finish('needs_input', '请确认要更新的本人任务及具体进展。')
       const body = report.parse({ summary: decision.summary, blocker: decision.blocker || undefined,
-        notify: job.notify, workStarted: decision.workStarted, expectedProjectRevision: project.revision })
-      store.atomic(() => this.apply(operationId, current.grant, current.project, task, body))
+        notify: job.notify, workStarted: decision.workStarted, expectedProjectRevision: latest.revision })
+      store.atomic(() => this.apply(operationId, current.grant, latest, task, body))
     } catch (error) {
       if (lifetime.aborted) throw error
-      if (error instanceof MemberApiError) return finish('rejected', '当前授权或任务状态不允许此次更新。')
+      if (error instanceof MemberApiError) return finish('rejected', '当前授权、项目范围或任务状态已变化，请重新确认。')
       finish('failed', '项目 Agent 处理失败，本次未更新进度。')
     }
   }
 
-  private result(data: string) {
+  private result(data: string, projects?: Map<string, Project>) {
     const parsed = JSON.parse(data)
+    if (parsed.projectId && projects) parsed.projectName = projects.get(parsed.projectId)?.name
+    if (projects && !parsed.projectId && parsed.business.state === 'needs_input') {
+      const candidates = [...projects.values()].map(p => p.name)
+      return { ...parsed, candidates, reply: candidates.length
+        ? `请补充项目名称后重发完整消息。可选项目有${candidates.join('、')}。` : '当前没有可用项目。' }
+    }
     if (parsed.business.state !== 'applied') return parsed as { operationId: string; projectId: string; business: { state: string }; reply: string }
     const { notificationId, unavailable, ...operation } = parsed as Operation
     const receipt = notificationId ? this.host.store.receipts.get(notificationId) : undefined

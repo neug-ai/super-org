@@ -181,3 +181,183 @@ it('declines a stale planner result even if the member has remained the owner', 
   expect(task().progress ?? []).toEqual([])
   expect(send).not.toHaveBeenCalled()
 })
+
+const automatic = (text: string, requestKey = 'direct') => ({
+  action: 'message', requestKey, body: { text, intent: 'apply' },
+})
+
+async function multiProject(title = '整理实验报告') {
+  const context = await setup()
+  const { h, grant, authorize } = context
+  const projects = new Projects(h.runtime.store)
+  let other = projects.create(ProjectInput.parse({ name: 'Benchmark', dingTalkGroup: 'other-room' }))
+  other = projects.change(other.id, ProjectChange.parse({ revision: other.revision,
+    change: { kind: 'add-member', memberId: grant.memberId } }))
+  other = projects.change(other.id, ProjectChange.parse({ revision: other.revision,
+    change: { kind: 'task', value: { title, ownerId: grant.memberId } } }))
+  authorize([{ ...grant, projects: [...grant.projects, other.id] }])
+  return { ...context, other, projects }
+}
+
+it('accepts a message without ids and never reroutes a retry after project access changes', async () => {
+  const { h, propose, call, task, grant, authorize, send, other, p } = await multiProject()
+  authorize([grant])
+  const message = automatic('已完成第一轮')
+  propose.mockResolvedValue({ ...proposed, taskId: task().id })
+  call(message)
+  await h.runtime.idle()
+  expect(call(message)).toMatchObject({ projectId: p.id, projectName: 'Pilot', business: { state: 'applied' } })
+  authorize([{ ...grant, projects: [other.id] }])
+  expect(() => call(message)).toThrow('not_found')
+  expect(call({ action: 'inbox', after: 0 })).toMatchObject({ events: [] })
+  expect(propose).toHaveBeenCalledTimes(1)
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+it('routes a unique owned task title to the correct project and its own group', async () => {
+  const { h, propose, call, task, send, other } = await multiProject()
+  const query = call({ action: 'myTasks' })
+  expect(query).toMatchObject({ projects: [{ projectName: 'Pilot', tasks: [{ title: 'Experiments' }] },
+    { projectName: 'Benchmark', tasks: [{ title: '整理实验报告' }] }] })
+  expect(JSON.stringify(query)).not.toContain('Unrelated')
+  propose.mockResolvedValue({ ...proposed, taskId: other.tasks[0]!.id })
+  const message = automatic('整理实验报告已完成初稿')
+  call(message)
+  await h.runtime.idle()
+  expect(call(message)).toMatchObject({ projectId: other.id, business: { state: 'applied' } })
+  expect(propose).toHaveBeenCalledTimes(1)
+  expect(propose.mock.calls[0]![0]).not.toContain('Experiments')
+  expect(send.mock.calls[0]![0].channel.address.conversationId).toBe('other-room')
+  expect(task().progress ?? []).toEqual([])
+})
+
+it('clarifies shared task titles, then accepts the project name without requiring a project ID', async () => {
+  const { h, propose, call, send, other, authorize, grant } = await multiProject('Experiments')
+  const first = automatic('Experiments 完成了')
+  const queued = call(first) as { operationId: string }
+  await h.runtime.idle()
+  expect(call({ action: 'operation', operationId: queued.operationId })).toMatchObject({
+    candidates: ['Pilot', 'Benchmark'], business: { state: 'needs_input' },
+  })
+  expect(propose).not.toHaveBeenCalled()
+  expect(send).not.toHaveBeenCalled()
+  propose.mockResolvedValue({ ...proposed, taskId: other.tasks[0]!.id })
+  const second = { ...first, requestKey: 'clarified', body: { ...first.body, projectName: 'benchmark' } }
+  call(second)
+  await h.runtime.idle()
+  expect(call(second)).toMatchObject({ projectName: 'Benchmark', business: { state: 'applied' } })
+  authorize([grant])
+  expect(JSON.stringify(call({ action: 'inbox', after: 0 }))).not.toContain('Benchmark')
+})
+
+it('refuses conflicting cues, a missing project hint, and model routing without matching evidence', async () => {
+  const { h, propose, call, send, other } = await multiProject()
+  propose.mockResolvedValue({ projectId: other.id, evidence: '报告' })
+  for (const text of ['Pilot 里整理实验报告的工作已开始', '我做完第一步了', '请更新 Pilot 和 Benchmark']) {
+    const input = automatic(text, randomUUID())
+    call(input)
+    await h.runtime.idle()
+    expect(call(input)).toMatchObject({ business: { state: 'needs_input' } })
+  }
+  const input = automatic('今天完成初稿', 'wrong-name')
+  call({ ...input, body: { ...input.body, projectName: 'Missing' } })
+  await h.runtime.idle()
+  expect(propose).toHaveBeenCalledTimes(1)
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('uses only a verified, distinctive fragment for natural language project selection', async () => {
+  const { h, propose, call, send, other } = await multiProject('编写涡轮压缩方案')
+  propose.mockResolvedValueOnce({ projectId: other.id, evidence: '涡轮压缩' })
+    .mockResolvedValueOnce({ ...proposed, taskId: other.tasks[0]!.id })
+  const request = automatic('涡轮压缩的方案写完了一半')
+  call(request)
+  await h.runtime.idle()
+  expect(call(request)).toMatchObject({ projectId: other.id, business: { state: 'applied' } })
+  expect(propose.mock.calls[0]![0]).not.toContain('Unrelated')
+  expect(propose.mock.calls[1]![0]).not.toContain('Experiments')
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+it('blocks a task transfer during inference, but tolerates independent teammate progress', async () => {
+  const { h, change, call, propose, send, p, task } = await setup()
+  const teammate = p.tasks.find(t => t.id !== task().id)!
+  const projects = new Projects(h.runtime.store)
+  propose.mockImplementationOnce(async () => {
+    projects.recordProgress(p.id, teammate.id, { summary: 'teammate report' },
+      { actorId: teammate.ownerId, source: 'member-api', messageId: 'other' })
+    return { ...proposed, taskId: task().id }
+  })
+  const first = automatic('登记第一阶段结果')
+  call(first)
+  await h.runtime.idle()
+  expect(call(first)).toMatchObject({ business: { state: 'applied' } })
+  expect(projects.detail(p.id).tasks.find(t => t.id === teammate.id)!.progress).toHaveLength(1)
+  propose.mockImplementationOnce(async () => {
+    change({ kind: 'task', id: task().id, value: { title: task().title, ownerId: teammate.ownerId, status: 'in-progress' } })
+    return { ...proposed, taskId: task().id }
+  })
+  const second = automatic('更新第二阶段结果', 'phase2')
+  call(second)
+  await h.runtime.idle()
+  expect(call(second)).toMatchObject({ business: { state: 'rejected' } })
+  expect(task().progress).toHaveLength(1)
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+it('runs different members concurrently, orders the same member across devices and isolates receipts', async () => {
+  const { h, p, task, call, propose, send, grant, authorize } = await setup()
+  const bob = p.tasks.find(t => t.ownerId !== grant.memberId)!
+  const device = (memberId: string) => {
+    const token = randomBytes(32).toString('base64url')
+    return { auth: 'Bearer ' + token, grant: { ...grant, memberId, agentId: randomUUID(),
+      digest: createHash('sha256').update(token).digest('hex') } }
+  }
+  const laptop = device(grant.memberId)
+  const colleague = device(bob.ownerId!)
+  authorize([grant, laptop.grant, colleague.grant])
+  const waiting = Promise.withResolvers<void>()
+  const started: string[] = []
+  propose.mockImplementation(async (prompt: string) => {
+    const context = JSON.parse(prompt.split('\n').at(-1)!)
+    started.push(context.text)
+    if (context.text === 'first') await waiting.promise
+    if (context.text === 'second') return { ...proposed, action: 'answered', taskId: '', reply: 'OK' }
+    return { ...proposed, taskId: context.tasks[0].id, summary: context.text }
+  })
+  const first = automatic('first', 'k1')
+  const second = { ...automatic('second', 'k1'), body: { text: 'second' } }
+  const other = automatic('other', 'k1')
+  call(first)
+  call(second, laptop.auth)
+  call(other, colleague.auth)
+  try {
+    await vi.waitFor(() => expect(call({ action: 'inbox', after: 0 }, colleague.auth))
+      .toMatchObject({ events: [{ type: 'progress.applied' }, { type: 'group.delivery' }] }))
+    expect(started).toEqual(['first', 'other'])
+    expect(call({ action: 'inbox', after: 0 })).toMatchObject({ events: [] })
+    expect(call({ action: 'inbox', after: 0 }, laptop.auth)).toMatchObject({ events: [] })
+  } finally { waiting.resolve() }
+  await h.runtime.idle()
+  expect(started).toEqual(['first', 'other', 'second'])
+  expect(propose.mock.calls[2]![0]).toContain('"latestProgress":{"at"')
+  expect(propose.mock.calls[2]![0]).not.toContain('Unrelated')
+  expect(task().progress).toHaveLength(1)
+  expect(call(other, colleague.auth)).toMatchObject({ business: { taskId: bob.id, state: 'applied' } })
+  expect(call(first)).toMatchObject({ business: { taskId: task().id, state: 'applied' } })
+  expect(send).toHaveBeenCalledTimes(2)
+})
+
+it('never falls back to another project when membership changes after an unscoped message was queued', async () => {
+  const { h, grant, call, propose, other, projects, send } = await multiProject()
+  const input = automatic('登记 Benchmark 的第一批结果')
+  const operation = call(input) as { operationId: string }
+  const transferred = projects.change(other.id, ProjectChange.parse({ revision: other.revision,
+    change: { kind: 'task', id: other.tasks[0]!.id, value: { title: other.tasks[0]!.title, ownerId: null } } }))
+  projects.change(other.id, ProjectChange.parse({ revision: transferred.revision,
+    change: { kind: 'remove-member', memberId: grant.memberId } }))
+  await h.runtime.idle()
+  expect(call({ action: 'operation', operationId: operation.operationId })).toMatchObject({ business: { state: 'rejected' } })
+  expect(propose).not.toHaveBeenCalled()
+  expect(send).not.toHaveBeenCalled()
+})

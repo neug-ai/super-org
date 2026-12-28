@@ -47,6 +47,20 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(json.loads(local.request.call_args.kwargs["body"]),
                          dict(action="message", projectId="p", requestKey="a", body={"text": "hi"}))
 
+    @patch("gateway.LocalConnection")
+    def test_automatic_routing_does_not_inject_an_operator_or_project(self, connection):
+        local = connection.return_value
+        response = local.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"business":{"state":"queued"}}'
+        result = self.client.post(BASE + "/messages", json={"text": "what is next?"},
+                                  headers={**self.auth, "Idempotency-Key": "a", "X-Project": "someone-else"})
+        self.assertEqual(result.status_code, 202)
+        self.assertEqual(json.loads(local.request.call_args.kwargs["body"]),
+                         dict(action="message", requestKey="a", body={"text": "what is next?"}))
+        self.client.get(BASE + "/tasks", headers=self.auth)
+        self.assertEqual(json.loads(local.request.call_args.kwargs["body"]), dict(action="myTasks"))
+
     def test_issue_rotate_revoke(self):
         root = Path(self.directory.name)
         def admin(*args):

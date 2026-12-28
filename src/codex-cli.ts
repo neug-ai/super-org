@@ -316,7 +316,8 @@ async function main(): Promise<void> {
     await harness.listen()
     const memberApiDir = process.env.SUPERAGENT_MEMBER_API_DIR?.trim()
     if (memberApiDir) {
-      await startMemberApi(runtime, memberApiDir)
+      const concurrency = z.coerce.number().int().min(1).max(16).parse(process.env.SUPERAGENT_MEMBER_API_CONCURRENCY ?? 3)
+      await startMemberApi(runtime, memberApiDir, concurrency)
       log('member_api_ready')
     }
     if (preview) closePreview = watchProjectPreview(runtime.store, port, preview, log)

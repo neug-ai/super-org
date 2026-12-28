@@ -64,6 +64,10 @@ def create_app(directory=None):
     def projects():
         return call("projects")
 
+    @app.get(BASE + "/tasks")
+    def all_my_tasks():
+        return call("myTasks")
+
     @app.get(BASE + "/projects/<project>/tasks")
     def tasks(project):
         if request.args.get("assignee", "me") != "me":
@@ -82,13 +86,14 @@ def create_app(directory=None):
         return call("progress", projectId=project, taskId=task, body=body,
                     requestKey=request.headers.get("Idempotency-Key", ""))
 
+    @app.post(BASE + "/messages")
     @app.post(BASE + "/projects/<project>/messages")
-    def messages(project):
+    def messages(project=None):
         body = request.get_json()
         if not isinstance(body, dict):
             return jsonify(error="invalid_request"), 400
-        result, status = call("message", projectId=project, body=body,
-                              requestKey=request.headers.get("Idempotency-Key", ""))
+        route = {"projectId": project} if project is not None else {}
+        result, status = call("message", body=body, requestKey=request.headers.get("Idempotency-Key", ""), **route)
         if status == 200 and result.get_json()["business"]["state"] == "queued":
             status = 202
         return result, status

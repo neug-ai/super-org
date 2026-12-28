@@ -17,14 +17,14 @@ async function removeStaleSocket(path: string) {
 }
 
 /** The only listener for this protocol is inside the owner's private directory. No management routes. */
-export async function startMemberApi(host: ConstructorParameters<typeof MemberApi>[0], dir: string) {
+export async function startMemberApi(host: ConstructorParameters<typeof MemberApi>[0], dir: string, concurrency?: number) {
   const info = lstatSync(dir)
   if (!isAbsolute(dir) || !info.isDirectory() || info.mode & 0o077 || info.uid !== process.getuid?.())
     throw new Error('Setup: SUPERAGENT_MEMBER_API_DIR must be a private, absolute directory (0700)')
   const path = join(dir, 'member.sock')
   if (Buffer.byteLength(path) > 100) throw new Error('Setup: Member API socket path too long')
   await removeStaleSocket(path)
-  const api = new MemberApi(host, join(dir, 'grants.json'))
+  const api = new MemberApi(host, join(dir, 'grants.json'), concurrency)
   const server = createServer({ requestTimeout: 10_000 }, async (req, res) => {
     const respond = (status: number, value: unknown) => {
       res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
