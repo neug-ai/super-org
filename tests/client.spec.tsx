@@ -509,3 +509,31 @@ it('shows causal history and confirmed Agent results, retains sync failure, and 
     expect([...page.container.querySelectorAll('button')].some(button => button.textContent === zh['project.retrySync'])).toBe(false)
   } finally { page.dispose() }
 })
+
+it('chooses existing people at project registration and opts into personal Agent sync explicitly', async () => {
+  const people = ['Alice', 'Ben', 'Chris'].map(name => ({ id: name.toLowerCase(), name, accounts: [] }))
+  const call = vi.fn(async (route: string) => {
+    if (route === 'GET projects') return []
+    if (route === 'GET members') return [...people, { id: 'bot', name: 'Agent',
+      accounts: [{ provider: 'agent', scope: '', accountId: 'project-agent' }] }]
+    if (route === 'POST projects') return { id: 'new' }
+    return {}
+  })
+  const page = await render({ options: { name: 'projects' }, component: () => <ProjectsPage t={t} call={call as unknown as Call} /> }, {})
+  try {
+    const button = [...page.container.querySelectorAll('button')].find(b => b.textContent === zh['project.create'])!
+    await act(async () => { button.click() })
+    const form = document.querySelector<HTMLFormElement>('[role="dialog"] form')!
+    form.querySelector<HTMLInputElement>('[name="name"]')!.value = 'Pilot'
+    const members = [...form.querySelectorAll<HTMLInputElement>('[name="memberIds"]')]
+    expect(members.map(m => m.value)).toEqual(people.map(m => m.id))
+    const sync = form.querySelector<HTMLInputElement>('[name="agentSync"]')!
+    expect(sync.checked).toBe(false)
+    for (const member of members) member.click()
+    sync.click()
+    await act(async () => { form.requestSubmit() })
+    expect(call).toHaveBeenCalledWith('POST projects', { body: expect.objectContaining({
+      name: 'Pilot', memberIds: ['alice', 'ben', 'chris'], agentSync: true,
+    }) })
+  } finally { page.dispose() }
+})

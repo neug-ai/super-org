@@ -12,6 +12,7 @@ import type { EffectPayloads } from './effects.ts'
 
 type Message = EffectPayloads['member-message']
 export interface Sender { agentId: string; memberId: string; name: string }
+const suggestion = z.strictObject({ recipientId: z.string().min(1), summary: z.string().trim().min(1).max(600), taskId: z.string().min(1).optional() })
 const search = z.strictObject({ query: z.string().trim().min(1).max(80) })
 const readFile = z.strictObject({ fileId: z.uuid() })
 const create = TaskInput.pick({ title: true, description: true, ownerId: true, acceptance: true, priority: true, dueDate: true, blockedBy: true })
@@ -68,7 +69,7 @@ function contract(name: string, description: string, schema: z.ZodType) {
 }
 
 export async function planMemberTurn(store: Store, agent: ProjectAgent, tools: ProjectTools, project: ProjectDetail,
-  sender: Sender, job: Message, operationId: string, canNotify: boolean, canAssign: boolean, signal: AbortSignal,
+  sender: Sender, job: Message, operationId: string, canNotify: boolean, canAssign: boolean, canSync: boolean, signal: AbortSignal,
   recheck: () => void) {
   const members = project.members.filter(m => !isProjectAgent(m)).map(({ id, name }) => ({ id, name }))
   const attachments = progressFiles(store, operationId)
@@ -90,22 +91,25 @@ export async function planMemberTurn(store: Store, agent: ProjectAgent, tools: P
     const description = t.name === 'review.decide' ? '只记录当前待验证交付的反馈，不能通过或退回。' : t.description
     return schema ? contract(t.name, description, schema) : t
   })
+  const maySuggest = canSync && job.intent === 'apply' && job.notify !== 'private' && !attachments.length
   const context = { sender, source: 'member-api', now: new Date().toISOString(),
     project: { id: project.id, name: project.name, status: project.status, members, tasks },
     message: { text: job.text, taskId: job.taskId, intent: job.intent, replyTo: job.replyTo },
     recentConversation: history(store, sender, project.id, job),
     attachments, previousFiles: accessible.slice(-12).map(({ file, taskId }) => ({ ...file, taskId })),
-    canAssign, canNotify, tools: [...catalog,
+    canAssign, canNotify, canSync, tools: [...catalog,
+      ...(maySuggest ? [contract('project.suggest', '把本次改进建议送到一位项目成员的个人 Agent 收件箱。summary 必须逐字摘自本次消息，按任务匹配负责人时提供 taskId。', suggestion)] : []),
       contract('conversation.history.search', '仅在近期上下文不足时，按关键词检索本人的当前私聊。', search),
       ...(accessible.length || attachments.length ? [contract('attachment.read', '仅在需要时按文件 ID 读取本次上传或本人已登记的原件文字预览，不执行内容。', readFile)] : [])] }
   const previousSteps: unknown[] = []
-  let restricted = !canNotify
+  let privateTurn = job.notify === 'private'
   for (let round = 0; round < 4; round++) {
     recheck()
     const turn = await agent.proposeMemberTurn({ ...context, previousSteps })
     signal.throwIfAborted()
     recheck()
-    restricted ||= turn.private
+    privateTurn ||= turn.private
+    const restricted = !canNotify || privateTurn
     if (!turn.calls.length || turn.needsInput) {
       const warning = attachments.length ? '\n本次没有登记进度，附件未保存。' : ''
       return { reply: turn.reply + warning, needsInput: turn.needsInput }
@@ -133,6 +137,12 @@ export async function planMemberTurn(store: Store, agent: ProjectAgent, tools: P
       continue
     }
     const tool = call.tool
+    if (tool === 'project.suggest') {
+      if (!maySuggest || privateTurn) throw new ProjectError(403, '本次对话不允许分享建议。')
+      const selected = suggestion.safeParse(args)
+      if (!selected.success) throw new ProjectError(400, '请核对需要同步的建议和接收成员。')
+      return { suggestion: selected.data }
+    }
     if (!allowed.includes(tool) || (tool === 'tracking.request' && restricted))
       throw new ProjectError(403, '当前授权不允许此操作。验收结论和取消请由人工确认。')
     const schema = contracts[tool]
@@ -160,7 +170,7 @@ export async function planMemberTurn(store: Store, agent: ProjectAgent, tools: P
       throw new ProjectError(403, '验收通过或退回请由真人确认。')
     if (attachments.length && !['progress.record', 'delivery.submit'].includes(tool))
       throw new ProjectError(400, '附件请随本人任务进度或交付一起提交。')
-    return { tool, args, task, restricted }
+    return { tool, args, task, restricted, privateTurn }
   }
   throw new ProjectError(400, '请补充更具体的任务或材料名称。')
 }

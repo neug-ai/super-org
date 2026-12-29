@@ -55,10 +55,14 @@ export const ProjectInput = z.strictObject({
   feishuChatId: z.string().trim().max(300).regex(/^oc_[a-zA-Z0-9]+$/).nullable().optional(),
   conversationBindings: z.record(z.string().regex(/^[a-z][a-z0-9-]{0,31}$/), z.string().trim().min(1).max(300)).optional(),
   autoAdvance: z.boolean().optional(),
+  agentSync: z.boolean().optional(),
   tracking: TrackingSchedule.nullable().optional(),
   dailyProgress: DailyProgressSchedule.nullable().optional(),
 })
 export type ProjectInput = z.input<typeof ProjectInput>
+// Initial membership belongs to registration only. Later edits must use the checked member operations.
+export const ProjectRegistration = ProjectInput.extend({ memberIds: ids.optional() })
+export type ProjectRegistration = z.input<typeof ProjectRegistration>
 const Priority = z.enum(['do', 'schedule', 'delegate', 'eliminate'])
 export type ProjectPriority = z.infer<typeof Priority>
 const defaultPriority = 'eliminate' as const
@@ -345,17 +349,22 @@ export class Projects {
     })
   }
 
-  create(value: z.output<typeof ProjectInput>): ProjectDetail {
+  create(value: z.output<typeof ProjectRegistration>): ProjectDetail {
     return this.store.atomic(() => {
       this.checkDingTalkGroup(value.dingTalkGroup)
       this.checkFeishuChat(value.feishuChatId)
       this.checkConversationBindings(value.conversationBindings)
       const at = isoNow()
+      const memberIds = [...new Set(value.memberIds)]
+      for (const memberId of memberIds) {
+        const member = this.store.get(KV.projects.member(memberId))
+        if (!member || isProjectAgent(member)) throw new ProjectError(400, 'Select existing team members')
+      }
       const project = { ...value, repository: value.repository ?? null, ...(value.repository && { repositoryLinkedAt: at }),
         issueUrl: null, id: randomUUID(), revision: 0, createdAt: at, updatedAt: at,
-        memberIds: [], tasks: [], milestones: [], decisions: [] }
+        memberIds, tasks: [], milestones: [], decisions: [] }
       this.store.set(KV.projects.project(project.id), project)
-      return { ...project, members: [], tickets: [] }
+      return this.detail(project.id)
     })
   }
 

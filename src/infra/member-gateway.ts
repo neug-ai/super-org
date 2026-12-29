@@ -25,9 +25,10 @@ function route(path: string) {
   if (file) return { action: 'file', fileId: file[1]!.toLowerCase() }
   const operation = /^operations\/([^/]+)$/.exec(path)
   if (operation) return { action: 'operation', operationId: operation[1] }
-  const match = /^projects\/([\w-]{1,128})\/(messages|tasks(?:\/([\w-]{1,128})(\/progress)?)?)$/.exec(path)
+  const match = /^projects\/([\w-]{1,128})\/(messages|inbox|tasks(?:\/([\w-]{1,128})(\/progress)?)?)$/.exec(path)
   if (!match) return
   const [, projectId, resource, taskId, progress] = match
+  if (resource === 'inbox') return { action: 'inbox', projectId }
   if (resource === 'messages') return { action: 'message', projectId }
   return { action: progress ? 'progress' : 'tasks', projectId, taskId }
 }
@@ -80,7 +81,7 @@ async function handle(dir: string, req: IncomingMessage): Promise<Result> {
     const cursor = params.get('after') ?? '0'
     if (params.getAll('after').length > 1 || !/^\d{1,16}$/.test(cursor) || !Number.isSafeInteger(Number(cursor)))
       return error(400, 'invalid_cursor')
-    return call(socket, authorization, { action, after: Number(cursor) })
+    return call(socket, authorization, { ...command, after: Number(cursor) })
   }
   if (action === 'tasks' && (params.getAll('assignee').length > 1 || (params.get('assignee') ?? 'me') !== 'me')) return invalid
   if (!submit) return call(socket, authorization, command)

@@ -9,7 +9,7 @@ import { TLSSocket } from 'node:tls'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { BlockList } from 'node:net'
 import { z } from 'zod'
-import { MemberInput, ProgressInput, ProjectChange, ProjectError, ProjectInput, Projects, type ProjectDetail, type ProjectExecution } from './projects.ts'
+import { MemberInput, ProgressInput, ProjectChange, ProjectError, ProjectRegistration, Projects, type ProjectDetail, type ProjectExecution } from './projects.ts'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -306,7 +306,7 @@ function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 
       return events().list({ ...options, workspaceOnly: workspaceOnly === 'true' })
     },
     'GET projects': () => projects.list(),
-    'POST projects': async ({ body }) => projects.create(ProjectInput.parse(await body())),
+    'POST projects': async ({ body }) => projects.create(ProjectRegistration.parse(await body())),
     'GET projects/issue': ({ query }) => runtime().projectIssue(z.string().trim().min(1).max(512).parse(query.url),
       z.string().min(1).max(128).optional().parse(query.projectId)),
     'GET projects/execution': () => ({ ...(host?.projectExecution() ?? { state: 'planning' }),

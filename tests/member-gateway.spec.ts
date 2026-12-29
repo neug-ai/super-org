@@ -234,3 +234,16 @@ it('runs activation, task discovery, progress with original file, receipts and r
   expect((await revoke(secret)).status).toBe(200)
   expect((await get(filePath)).status).toBe(401)
 })
+
+it('links existing device credentials to a project by ID without rotating tokens or changing scopes', async () => {
+  const ids = await Promise.all(['a', 'b'].map(member => admin('issue', '--member', member, '--project', 'first',
+    '--name', 'laptop', '--out', join(dir, member))))
+  const before = JSON.parse(read(registry))
+  const args = ['--project', 'new', ...ids.flatMap(id => ['--agent', id])]
+  await expect(admin('link-project', ...args, '--agent', randomUUID())).rejects.toThrow('Unknown')
+  expect(JSON.parse(read(registry))).toEqual(before)
+  for (let i = 0; i < 2; i++) await admin('link-project', ...args)
+  expect(JSON.parse(read(registry))).toEqual(before.map((entry: object) => ({ ...entry, projects: ['first', 'new'] })))
+  await admin('unlink-project', ...args)
+  expect(JSON.parse(read(registry))).toEqual(before)
+})

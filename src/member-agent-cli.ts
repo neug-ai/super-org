@@ -14,6 +14,7 @@ node lib/member-agent.js serve [--bind 127.0.0.1:3191] [--certfile CERT --keyfil
 node lib/member-agent.js invite|issue --member ID --project ID [--project ID] --name NAME --out FILE
     [--days 30] [--hours 24] [--write] [--messages] [--manage] [--assign] [--notify]
 node lib/member-agent.js list
+node lib/member-agent.js link-project|unlink-project --project ID --agent ID [--agent ID]
 node lib/member-agent.js rotate --agent ID --out FILE [--days 30]
 node lib/member-agent.js revoke --agent ID`
 
@@ -33,6 +34,26 @@ function serve(dir: string, args: string[]) {
   server.on('error', () => { console.error('Member gateway listener failed. Check the bind address and port.'); process.exitCode = 1 })
   server.listen(port, host, () => console.log('Member gateway ready (%s)', tls ? 'HTTPS' : 'HTTP'))
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => server.close())
+}
+
+async function changeAccess(dir: string, action: string, args: string[]) {
+  const { values } = parseArgs({ args, options: { project: { type: 'string' }, agent: { type: 'string', multiple: true } } })
+  const project = values.project
+  const ids = new Set(values.agent)
+  if (!project || !ids.size) throw new UsageError('Supply --project and one or more --agent IDs')
+  await updateGrants(dir, entries => {
+    const devices = entries.filter(g => ids.has(g.agentId))
+    if (devices.length !== ids.size) throw new UsageError('Unknown --agent')
+    for (const device of devices) {
+      const projects = new Set(device.projects)
+      if (action === 'link-project') projects.add(project)
+      else projects.delete(project)
+      if (!projects.size) throw new UsageError('Cannot remove the last project. Use revoke to disable a device.')
+      device.projects = [...projects]
+    }
+    return devices.length
+  })
+  console.log([...ids].join('\n'))
 }
 
 async function admin(dir: string, action: string, args: string[]) {
@@ -92,9 +113,10 @@ async function main() {
   const [action, ...args] = process.argv.slice(2)
   if (action === '--help') return console.log(usage)
   const dir = process.env.SUPERAGENT_MEMBER_API_DIR?.trim()
-  if (!dir || !isAbsolute(dir) || !action || !['serve', 'invite', 'issue', 'list', 'rotate', 'revoke'].includes(action))
+  if (!dir || !isAbsolute(dir) || !action || !['serve', 'link-project', 'unlink-project', 'invite', 'issue', 'list', 'rotate', 'revoke'].includes(action))
     throw new UsageError(usage)
   if (action === 'serve') return serve(dir, args)
+  if (action === 'link-project' || action === 'unlink-project') return changeAccess(dir, action, args)
   await admin(dir, action, args)
 }
 

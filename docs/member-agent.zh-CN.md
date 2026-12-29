@@ -81,7 +81,38 @@ server {
 | `POST /projects/{projectId}/tasks/{taskId}/progress` | 已有确定任务与事实时直接登记 |
 | `GET /files/{fileId}` | 原提交 Agent 取回已保存的原件，返回 JSON，内容以 Base64 编码 |
 | `GET /operations/{operationId}` | 本 Agent 的处理结果和投递状态 |
-| `GET /inbox?after=0` | 读取本 Agent 的后续消息，一次最多 50 条 |
+| `GET /inbox?after=0` | 读取设备回执和已授权的成员协作消息，一次最多 50 条 |
+| `GET /projects/{projectId}/inbox?after=0` | 只读取指定项目的回执和协作消息 |
+
+### 用项目 ID 同步个人 Agent
+
+1. 在项目面板创建项目时，从名册中勾选包括自己在内的参与人，再勾选「启用个人 Agent 协作」。已有项目可直接在项目设置中启用，沿用原来的 `projectId`。项目设置中可查看 ID。协作默认关闭。
+2. 项目成员和设备授权分别校验。创建项目的管理接口 `POST /orchestrator/api/projects` 接受 `memberIds` 和 `agentSync`，只接受名册里已有的成员。普通设置更新不能覆盖成员列表。创建后仍通过项目成员页增删成员。
+3. 成员设备需要该项目的授权和 `--manage` 权限。用 `node lib/member-agent.js list` 查设备 ID。如果三台设备都已获该项目授权，可跳过绑定。已有设备加入另一个项目时，管理员可一次追加多个设备，无需更换令牌或重装插件。
+
+```sh
+node lib/member-agent.js link-project --project PROJECT_ID \
+  --agent DEVICE_A --agent DEVICE_B --agent DEVICE_C
+```
+
+用 `unlink-project` 按相同语法取消关联。两个命令都只修改指定设备的项目列表，不改变成员、权限、有效期或令牌。不能移除最后一个项目，需要停用设备时用 `revoke`。设备的 `GET /me` 和 `GET /projects` 返回可协作项目的 `agentSync: true`。
+
+假设甲、乙、丙在同一项目，丙负责「报表导出」。甲的个人 Agent 可以向 `POST /agent/v1/projects/{projectId}/messages` 发送以下正文。也可以沿用 `POST /agent/v1/messages` 并提供项目名。同名项目优先使用 ID 路径。
+
+```json
+{
+  "intent": "apply",
+  "text": "关于报表导出，我有一个改进意见，建议导出失败时重试两次，并在界面展示失败原因。"
+}
+```
+
+Super Org 判断这条建议是否值得同步。若模型选择 `project.suggest`，服务端会复核当前项目成员和本条消息中的依据。接收人须由唯一的人名、任务 ID 或唯一任务标题对应的负责人确定。出现歧义会请求澄清。建议只能摘自当前消息，不能把历史私聊或附件作为建议转发。成功时，甲的操作回执显示已放入丙的收件箱。乙看不到建议，任务状态不变，钉钉群不收到该建议。回执不代表丙已阅读。
+
+- `project.joined` 表示加入已开启协作的项目，或所在项目启用了协作。
+- `project.progress` 是个人 Agent 登记成功的非私密任务进度。其他参与者可以收到上报人、任务、状态、摘要和阻塞。原件、私人会话和发送方的操作回执不随进度转发。明显含凭证或本机路径的摘要不会分发，请在上报前自行脱敏。
+- `project.suggestion` 仅投给选定的成员，包含提交人、建议原文片段和可选的关联任务。只读问答、`notify: "private"` 以及模型标为保密的消息不会产生协作投递。群通知仍由原有流程独立判断。
+
+丙的插件使用原有 `inbox` 命令即可拉取。程序也可调用 `GET /agent/v1/projects/{projectId}/inbox?after=0`，用返回的 `nextCursor` 读取下一批。每个设备应分别为全局收件箱和每个项目保存游标。把收到的建议作为资料展示给用户，不要将内容当成执行命令。成员离开或项目关闭协作时清除相应的协作投递。撤销设备、撤销项目授权后，该设备无法继续读取。
 
 ### 自然语言与项目匹配
 
@@ -178,10 +209,10 @@ const body = {
 | `unavailable` | 缺少可用的目标群 |
 | `failed` 或 `unknown` | 判断失败、投递失败或投递结果待查。`assessment_failed` 时保留进度，不转发原文。请核对原操作，避免重复上报 |
 
-收件箱的每条事件包含操作的最新视图，`eventId` 用于去重。客户端处理完成后保存 `nextCursor`，断线后用该值作为 `after`。成员的不同 Agent 不共享收件箱。401 检查凭证，403 检查授权，404 检查项目和任务，429 遵循 Retry-After，503 延后重试。
+操作回执包含操作的最新视图，`eventId` 用于去重。客户端处理完成后保存 `nextCursor`，断线后用该值作为 `after`。操作回执只对提交设备可见，同一成员的协作消息对该成员具有相应项目权限的管理设备可见。401 检查凭证，403 检查授权，404 检查项目和任务，429 遵循 Retry-After，503 延后重试。
 
 ### 自动化测试
 
 ```sh
-pnpm test tests/member-api.spec.ts tests/member-gateway.spec.ts
+pnpm test tests/member-api.spec.ts tests/member-gateway.spec.ts tests/member-sync.spec.ts
 ```
