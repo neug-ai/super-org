@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "statusMessage": "Super Org 进度同步",
+            "command": "python3 -I -B \"${PLUGIN_ROOT}/skills/superorg-sync/scripts/superorg.py\" hook",
+            "timeout": 4
+          }
+        ]
+      }
+    ]
+  }
+}

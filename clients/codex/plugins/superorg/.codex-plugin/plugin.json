@@ -1,0 +1,22 @@
+{
+  "name": "superorg",
+  "version": "0.6.0",
+  "description": "创建项目并选择成员，按项目绑定工作目录，增量接收协作消息、提交定向建议和同步任务进度。",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Super Org",
+    "shortDescription": "创建项目，同步进度和同事建议，管理任务与交付",
+    "longDescription": "按项目读取新消息并记录同步位置。可按目录启用收件提醒，按任务授权自动上报。支持上传和下载原件、交付、反馈及插件升级。",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "帮我查一下 Super Org 中我负责的任务。",
+      "根据这次工作整理一条进度草稿，先不要发送。",
+      "把本次已验证的进展同步到 Super Org，并告诉我是否通知了项目群。",
+      "帮我同步这个项目的新进展和同事发来的改进建议。"
+    ]
+  }
+}
