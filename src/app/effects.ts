@@ -14,7 +14,7 @@ import type { ProjectActionMessage } from './project-actions.ts'
 export interface EffectPayloads {
   'project-issue-sync': { id: string }
   'member-message': { memberId: string; credential: string; routeScope?: string; projectName?: string; text: string; taskId?: string
-    intent: 'ask' | 'apply'; notify: 'private' | 'auto' | 'group' }
+    intent: 'ask' | 'apply' | 'progress'; conversationId?: string; replyTo?: string; managed?: boolean; notify: 'private' | 'auto' | 'group' }
   'message-compose': { id: string }
   'project-events': Record<string, never>
   'project-agent': { runId: string }

@@ -6,6 +6,7 @@ import re
 import socket
 from pathlib import Path
 
+from grants import exchange
 from flask import Flask, jsonify, request
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
@@ -81,6 +82,20 @@ def create_app(directory=None):
     @app.get(BASE + "/files/<uuid:file_id>")
     def file_content(file_id):
         return call("file", fileId=str(file_id))
+
+    @app.post(BASE + "/activate")
+    @app.post(BASE + "/devices/revoke")
+    def device():
+        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", request.headers.get("Authorization", ""))
+        if not match:
+            return jsonify(error="invalid_credential"), 401
+        try:
+            result = exchange(path.parent, match[1], revoke=request.path.endswith("/revoke"))
+        except (OSError, ValueError, KeyError):
+            return jsonify(error="credentials_unavailable"), 503
+        if not result:
+            return jsonify(error="invalid_credential"), 401
+        return jsonify(result)
 
     @app.get(BASE + "/me")
     def me():

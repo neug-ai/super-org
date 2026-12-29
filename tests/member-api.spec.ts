@@ -517,3 +517,153 @@ it('discards staged bytes if access is revoked while the planner is running', as
   expect(task().progress ?? []).toEqual([])
   expect(h.runtime.store.db.prepare('SELECT count(*) AS n FROM progress_file').get()?.n).toBe(0)
 })
+
+const toolCall = (tool: string, args: object) => ({
+  calls: [{ tool, arguments: JSON.stringify(args) }], private: false, needsInput: false, reply: '',
+})
+const answer = (reply: string, needsInput = false) => ({ calls: [], reply, private: false, needsInput })
+
+async function managed() {
+  const fixture = await setup()
+  const { grant, authorize, call, h, propose } = fixture
+  const device = { ...grant, scopes: [...grant.scopes, 'tasks:manage'] }
+  authorize([device])
+  const turn = async (text: string, result: object, extra = {}) => {
+    propose.mockResolvedValueOnce(result)
+    const request = { action: 'message', requestKey: randomUUID(), body: { text, intent: 'apply', ...extra } }
+    const queued = call(request) as { operationId: string }
+    await h.runtime.idle()
+    return call({ action: 'operation', operationId: queued.operationId }) as {
+      operationId: string; business: { taskId: string; state: string; tool?: string; files?: { fileId: string }[] }; reply: string
+    }
+  }
+  return { ...fixture, device, turn }
+}
+
+it('uses the authenticated sender and a private continuation, sharing task tools without accepting client identity', async () => {
+  const { turn, device, task, grant, authorize, propose, call, send } = await managed()
+  const first = await turn('登记进度，已完成首批实验', answer('请选择 1. 甲 2. Experiments', true))
+  expect(first.business.state).toBe('needs_input')
+  const second = await turn('第二个', toolCall('progress.record', { taskId: task().id, summary: '完成首批实验', workStarted: true }),
+    { replyTo: first.operationId, notify: 'private' })
+  expect(second.business).toMatchObject({ state: 'applied', tool: 'progress.record' })
+  const context = JSON.parse(propose.mock.calls[1]![0].split('\n').at(-1))
+  expect(context.sender).toEqual({ name: 'Alice', memberId: grant.memberId, agentId: grant.agentId })
+  expect(context.recentConversation[0].reply).toContain('请选择')
+  expect(task().progress![0]!.author).toBe('Alice')
+  expect(send).not.toHaveBeenCalled()
+  const request = { action: 'message', requestKey: 'bad', body: { text: 'x', replyTo: first.operationId } }
+  expect(() => call({ ...request, body: { ...request.body, sender: { name: 'Bob' } } })).toThrow('invalid_request')
+  expect(() => call({ ...request, body: { ...request.body, conversationId: 'another' } })).toThrow('not_found')
+  authorize([{ ...device, agentId: randomUUID() }])
+  expect(() => call(request)).toThrow('not_found')
+  await turn('最近跟进了什么', answer('尚未沟通'), { intent: 'ask' })
+  expect(propose.mock.calls[2]![0]).not.toContain('请选择 1.')
+})
+
+it('allows named assignment only with a separate grant and refuses tool escalation', async () => {
+  const { turn, task, authorize, device, p, grant, send } = await managed()
+  const bob = p.members.find(m => m.name === 'Bob')!.id
+  const create = { title: 'Benchmark', ownerId: bob, acceptance: '提交报告' }
+  expect((await turn('交给 Bob', toolCall('task.create', create))).business.state).toBe('needs_input')
+  authorize([{ ...device, scopes: [...device.scopes, 'tasks:assign'] }])
+  expect((await turn('给我创建', toolCall('task.create', create))).business.state).toBe('needs_input')
+  const ok = await turn('分配 Benchmark 给 Bob', toolCall('task.create', create))
+  expect(ok.business).toMatchObject({ state: 'applied', tool: 'task.create' })
+  expect(send).toHaveBeenCalledTimes(1)
+  const taskId = task().id
+  for (const result of [toolCall('execution.start', { taskId }), toolCall('review.decide', { taskId, outcome: 'accepted' }),
+    toolCall('delivery.submit', { taskId, summary: 'done', outcome: 'accepted' }),
+    toolCall('task.update', { taskId, changes: { status: 'cancelled' } }),
+    toolCall('task.update', { taskId: ok.business.taskId, changes: { title: 'stolen' } })])
+    expect((await turn('修改任务', result)).business.state).not.toBe('applied')
+  expect((await turn('只是查询', toolCall('task.create', { ...create, ownerId: grant.memberId, title: 'x' }), { intent: 'ask' }))
+    .business.state).not.toBe('applied')
+  expect(task().status).toBe('todo')
+})
+
+it('runs creation, edit, explicit start, closure and feedback with the project tools, never self-accepts', async () => {
+  const { turn, grant, task, send } = await managed()
+  const quiet = { notify: 'private' }
+  const created = await turn('新建测试任务', toolCall('task.create', { title: 'New task', ownerId: grant.memberId, acceptance: 'Report' }), quiet)
+  expect(created.business).toMatchObject({ state: 'applied', tool: 'task.create', currentStatus: 'todo' })
+  const taskId = task().id
+  await turn('修改截止日期', toolCall('task.update', { taskId, changes: { dueDate: '2028-01-02' } }), quiet)
+  expect(task().dueDate).toBe('2028-01-02')
+  await turn('开始', toolCall('task.start', { taskId }), quiet)
+  expect(task().status).toBe('in-progress')
+  const close = await turn('关掉任务', toolCall('task.request_close', { taskId }), quiet)
+  expect(close.business).toMatchObject({ state: 'applied', tool: 'task.request_close', currentStatus: 'in-review' })
+  const reviewId = task().reviews![0]!.id
+  const feedback = { taskId, reviewId, outcome: 'feedback', reason: '待检查日志' }
+  const result = await turn('反馈', toolCall('review.decide', feedback), quiet)
+  expect(result.business.state).toBe('applied')
+  expect(task().reviews![0]!.feedback![0]!.reason).toBe('待检查日志')
+  await turn('验收通过', toolCall('review.decide', { ...feedback, outcome: 'accepted' }), quiet)
+  expect(task().status).toBe('in-review')
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('preserves an original with delivery, checks the actual review result and supports on-demand private preview', async () => {
+  const { turn, task, send, propose } = await managed()
+  const report = await turn('交付这份报告', toolCall('delivery.submit', { taskId: task().id, summary: '已完成实验' }),
+    { files: [upload()] })
+  expect(report.business).toMatchObject({ state: 'applied', tool: 'delivery.submit', currentStatus: 'in-review' })
+  expect(send).toHaveBeenCalledTimes(1)
+  const fileId = report.business.files![0]!.fileId
+  propose.mockResolvedValueOnce(toolCall('attachment.read', { fileId }))
+  const response = await turn('读上次的 HTML', answer('研究结果'), { intent: 'ask' })
+  expect(response.business.state).toBe('answered')
+  expect(propose.mock.calls.at(-1)![0]).toContain('研究结果')
+  expect(propose.mock.calls.at(-1)![0]).not.toContain('privateScript')
+})
+
+it('isolates concurrent authenticated members and does not promote automatic reports into managed calls', async () => {
+  const { device, call, authorize, h, p, task, propose } = await managed()
+  const bob = p.members.find(m => m.name === 'Bob')!
+  const secret = randomBytes(32).toString('base64url')
+  const other = { ...device, agentId: randomUUID(), memberId: bob.id, digest: createHash('sha256').update(secret).digest('hex') }
+  authorize([{ ...device, activateBy: '2099-01-01T00:00:00Z' }])
+  expect(() => call({ action: 'me' })).toThrow('invalid_token')
+  authorize([device, other])
+  const auth = 'Bearer ' + secret
+  const report = (who: string) => ({ action: 'message', requestKey: 'concurrent',
+    body: { text: who + ' 本次进展', intent: 'apply', notify: 'private', files: [upload(who + '.html')] } })
+  const ids: Record<string, string> = { Alice: task().id, Bob: p.tasks.find(t => t.ownerId === bob.id)!.id }
+  propose.mockImplementation(async (prompt: string) => {
+    const context = JSON.parse(prompt.split('\n').at(-1)!)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    return toolCall('progress.record', { taskId: ids[context.sender.name], summary: context.sender.name + ' 实验已开始', workStarted: true })
+  })
+  const a = call(report('Alice')) as { operationId: string }
+  const b = call(report('Bob'), auth) as { operationId: string }
+  await h.runtime.idle()
+  expect(call({ action: 'operation', operationId: a.operationId })).toMatchObject({ business: { state: 'applied', taskId: ids.Alice } })
+  expect(call({ action: 'operation', operationId: b.operationId }, auth)).toMatchObject({ business: { state: 'applied', taskId: ids.Bob } })
+  const fileId = task().progress![0]!.files![0]!.fileId
+  expect(() => call({ action: 'file', fileId }, auth)).toThrow('not_found')
+  expect(() => call({ action: 'operation', operationId: a.operationId }, auth)).toThrow('not_found')
+  propose.mockResolvedValueOnce({ ...proposed, taskId: task().id })
+  const auto = { action: 'message', requestKey: 'only-progress', body: { text: '已开始', taskId: task().id, intent: 'progress', notify: 'private' } }
+  call(auto)
+  await h.runtime.idle()
+  expect(call(auto)).toMatchObject({ business: { tool: 'progress.record', state: 'applied' } })
+  expect(propose.mock.calls.at(-1)![0]).not.toContain('task.create')
+})
+
+it('rejects stale managed writes, and returns the real event outcome for an unsatisfied dependency', async () => {
+  const { turn, device, task, propose, change, p, authorize, send } = await managed()
+  const taskId = task().id
+  propose.mockImplementationOnce(async () => {
+    authorize([{ ...device, scopes: ['tasks:read'] }])
+    return toolCall('task.start', { taskId })
+  })
+  const denied = await turn('开工', toolCall('task.request_close', { taskId }))
+  expect(denied.business.state).toBe('rejected')
+  authorize([device])
+  change({ kind: 'task', id: taskId, value: { title: task().title, ownerId: device.memberId, blockedBy: [p.tasks.find(t => t.id !== taskId)!.id] } })
+  const close = await turn('关闭', toolCall('task.request_close', { taskId }))
+  expect(close.business.state).toBe('rejected')
+  expect(task().status).toBe('todo')
+  expect(send).not.toHaveBeenCalled()
+})

@@ -67,7 +67,11 @@ export function readProgressFile(store: Store, location: FileLocation) {
   const progress = task?.progress?.find(p => p.id === location.progressId)
   const file = progress?.files?.find(f => f.fileId === location.fileId)
   if (!file || !progress || progress.source !== 'member-api') return
-  const row = store.db.prepare('SELECT bytes FROM progress_file WHERE id = ? AND operation = ?').get(file.fileId, progress.messageId)
+  return verifiedOriginal(store, progress.messageId, file)
+}
+
+function verifiedOriginal(store: Store, operationId: string, file: ProgressFile) {
+  const row = store.db.prepare('SELECT bytes FROM progress_file WHERE id = ? AND operation = ?').get(file.fileId, operationId)
   if (!row || !(row.bytes instanceof Uint8Array)) return
   const bytes = Buffer.from(row.bytes)
   if (bytes.length !== file.size || digest(bytes) !== file.sha256) throw new Error('attachment_integrity')
@@ -77,4 +81,10 @@ export function readProgressFile(store: Store, location: FileLocation) {
 export async function readProgressFileText(store: Store, location: FileLocation, signal: AbortSignal) {
   const original = readProgressFile(store, location)
   if (original) return readAttachmentText(original.file.name, original.bytes, signal)
+}
+
+/** For an authenticated, still-pending turn. Never exposed by the public file route. */
+export async function previewStagedFile(store: Store, operationId: string, file: ProgressFile, signal: AbortSignal) {
+  const original = verifiedOriginal(store, operationId, file)
+  if (original) return readAttachmentText(file.name, original.bytes, signal)
 }

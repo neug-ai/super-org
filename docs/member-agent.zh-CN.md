@@ -1,10 +1,10 @@
 # 个人 Agent 接入 Super Org
 
-成员可以从自己的 Agent 查询本人任务、上报进度并读取回执。入口默认关闭。第一版支持单轮问答、单项进展、随进度保存和取回原件、钉钉项目群通知。历史会话、项目管理和人工验收不在此入口开放。
+成员可以从自己的 Agent 查询本人任务、上报进度并读取回执。入口默认关闭。支持一次性激活、分设备私聊、按需检索本人消息、任务管理、交付与验收反馈、保存和取回原件以及项目群通知。最终验收结论和取消仍需人工处理。
 
 ## 本机部署
 
-使用现有 headless Super Org、Python 3.10+、Gunicorn 和 Flask。Flask 只转发固定操作到本机 Unix Socket。所有业务写入共用 Super Org 中的项目规则、数据库和通知队列。不要转发管理面板。
+使用现有 headless Super Org、Python 3.10+、Gunicorn 和 Flask。Flask 负责兑换激活码、撤销本设备，其余固定业务操作通过本机 Unix Socket 交给 Super Org。所有业务写入共用 Super Org 中的项目规则、数据库和通知队列。不要转发管理面板。
 
 1. 在本机管理面板确认成员、项目及任务负责人，取对应 ID。一个密钥绑定一个成员和一个个人 Agent，可限定多个项目。服务每次都校验实际项目成员身份。
 2. 在项目根目录执行以下步骤。用当前系统账号运行两个服务，选择仅限本账号访问的目录。目录绝对路径应尽量短，含 `/member.sock` 的 UTF-8 路径须在 100 字节以内。
@@ -13,9 +13,9 @@
 export SUPERAGENT_MEMBER_API_DIR="$HOME/.super-org-members"
 python3 -m venv scripts/member-agent/.venv
 scripts/member-agent/.venv/bin/pip install -r scripts/member-agent/requirements.txt
-python3 scripts/member-agent/grants.py issue \
+python3 scripts/member-agent/grants.py invite \
   --name laptop --member MEMBER_ID --project PROJECT_ID --days 7 \
-  --messages --write --notify --out "$HOME/member-agent-token"
+  --messages --write --manage --hours 24 --out "$HOME/member-agent-invite"
 ```
 
 3. 将同一个 `SUPERAGENT_MEMBER_API_DIR` 绝对路径配置到 Super Org 的环境，构建并按已有部署方式重启 headless 服务。日志出现 `member_api_ready` 后再启动 Flask。已有运行实例使用同一个状态目录时，不能再启动第二个实例。
@@ -49,7 +49,12 @@ server {
 
 ### 凭证管理
 
-`issue` 输出 Agent ID，将密钥写到指定的新文件，权限为 0600。通过安全渠道交给对应成员，客户端从凭证存储中读取。禁止把密钥贴入对话、命令参数、仓库、URL 或模型提示词。服务端只保存验证摘要。授权条目存储在 0700 目录中的 `grants.json`，写入使用文件锁和原子替换。
+每位成员的每台设备单独签发一次 `invite`。上面的命令输出设备 Agent ID，把一次性激活码写到新文件。默认激活窗口 24 小时，`--hours` 可取 1 至 168，小于等于设备有效期。`--days` 从签发时开始计算，默认 30 天。新设备须用新码，不能将同一码转发给多人。
+
+- 激活客户端在 HTTPS 上调用 `POST /agent/v1/activate`，使用 `Authorization: Bearer <一次性激活码>`，请求体为空。成功返回 `agentId`、`token`、`expiresAt`。只保存到本机私有配置。成功后原码立即失效，禁止把激活响应发送给模型。断线且未保存凭证时，由管理员撤销原设备后重新签发。
+- `POST /agent/v1/devices/revoke` 使用当前设备 Token 立即撤销自身，不影响同人的其他设备。激活与撤销无需幂等键。管理员也可通过本机 `revoke` 撤销未兑换的激活码。
+- `--manage` 需要 `--write --messages`，增加项目成员及任务摘要、私聊历史、任务管理、交付和反馈权限。`--assign` 在此基础上允许手动指派其他项目成员。`--notify` 单独授权群通知和跟进。已有凭证不会自动获得新权限。
+- 兼容直接签发设备 Token 的 `issue` 命令。该命令输出 Agent ID，将密钥写到指定的新文件，权限为 0600。通过安全渠道交给对应成员，客户端从凭证存储中读取。禁止把密钥贴入对话、命令参数、仓库、URL 或模型提示词。服务端只保存验证摘要。授权条目存储在 0700 目录中的 `grants.json`，写入使用文件锁和原子替换。
 
 - 默认只读本人任务。`--messages` 允许调用项目模型，`--write` 允许上报本人进度，`--notify` 允许将其同步到项目绑定的钉钉群。按需授予权限。
 - 用 `python3 scripts/member-agent/grants.py list` 查看本机登记。用 `rotate --agent AGENT_ID --out NEW_FILE --days 7` 轮换，用 `revoke --agent AGENT_ID` 撤销。轮换保留 Agent ID。旧凭证提交但尚未执行完的模型操作需重新核验。已经提交的进度及其待发通知仍会保留。
@@ -58,10 +63,12 @@ server {
 
 ## API 约定
 
-基础路径为 `/agent/v1`，所有请求都需要 `Authorization: Bearer <token>`。POST 使用 UTF-8 JSON，普通正文最大 16 KiB，含文件时整个请求最大 12 MiB，发送时提供 Content-Length。提供 `Idempotency-Key` 请求头，每个新请求使用新 UUID，重试使用原值和原报文。服务端根据 Agent、成员、请求路径及幂等键去重。自动匹配的请求在选择项目前去重，授权变化后也不会把重试变成另一个项目的新操作。重复请求返回现有结果，同一键修改正文返回 409。
+基础路径为 `/agent/v1`，除激活使用一次性码外，所有请求都需要 `Authorization: Bearer <token>`。POST 使用 UTF-8 JSON，普通正文最大 16 KiB，含文件时整个请求最大 12 MiB，发送时提供 Content-Length。提供 `Idempotency-Key` 请求头，每个新请求使用新 UUID，重试使用原值和原报文。服务端根据 Agent、成员、请求路径及幂等键去重。自动匹配的请求在选择项目前去重，授权变化后也不会把重试变成另一个项目的新操作。重复请求返回现有结果，同一键修改正文返回 409。
 
 | 方法及相对路径 | 用途 |
 |---|---|
+| `POST /activate` | 用一次性码兑换本设备 Token |
+| `POST /devices/revoke` | 撤销本设备 |
 | `GET /me` | 成员、Agent、有效期、权限和可访问项目 |
 | `GET /projects` | 当前授权且未归档的项目 |
 | `GET /tasks` | 按项目列出本人在所有授权项目中的任务摘要，调用时无需项目 ID |
@@ -85,11 +92,25 @@ server {
 }
 ```
 
-`text` 最多 4000 字符。可选的 `taskId` 将上下文限制到具体任务。默认 `intent=ask` 只回答，`apply` 允许登记本人进度。模型只接收本人任务的有限信息，提交前再次检查授权、负责人及项目版本。任务不明确时返回 `needs_input`，下一条请求用新键提供完整上下文。只读问答不会发群。
+每次提供 `text`（最多 4000 字）。`projectName` 与项目路径二选一，也可都省略。`taskId` 可选。服务端从凭证解析成员 ID、姓名和设备 ID，并将已验证的身份交给项目 Agent。客户端不能提交发送者、操作人或管理权限。
+
+| 意图 | 行为 |
+|---|---|
+| `ask`（默认） | 只读问答。具备管理权限时，能查看授权项目任务摘要，按需检索当前私聊，读取本人本设备提交的原件预览 |
+| `progress` | 只允许登记本人进度，供自动模式使用。不能注册、改派、关闭或提交交付 |
+| `apply` | 手动请求。没有管理权限时只登记本人进度。具备管理权限时可提交下列项目操作 |
+
+一次处理一项写操作。查阅资料和历史可在写入前按需进行。任务注册需明确负责人，修改任务和提交交付限本人负责的开放任务。指派他人须有分派权限，当前消息中要点明唯一的成员姓名。申请关闭原任务会发起待验证，不会直接完成或取消。允许对本版待验证交付提交反馈，验收结论和取消仍通过原人工入口。明确请求进度跟进时需有通知权限。个人 API 不启动后台执行，不开放本机管理工具。
+
+```json
+{"intent":"apply","conversationId":"session-1","text":"请登记测试数据整理任务，我来负责，下周五交一份测试报告。","notify":"private"}
+```
+
+成员、设备、项目及 `conversationId` 共同限定历史。未提供会话编号使用默认会话，建议每个对话单独设置，最多 128 个字母、数字、下划线或连字符。默认只取最近 6 条。项目明确后可用 `replyTo` 指向同一会话中已处理的操作 ID，对追问直接回复“第二个”。项目不明确时补充项目名后重发完整事实。含文件的请求在未登记时清理暂存原件，补充时需要再次携带文件。
 
 HTTP 202 表示已持久化并排队。每 2 秒查询一次 `GET /operations/{operationId}`，直到 `business.state` 为 `answered`、`needs_input`、`applied`、`rejected` 或 `failed`。展示 `reply` 和业务结果。处理超时时继续查原操作。
 
-项目匹配只在密钥授权、本人仍在参与且未归档的项目中进行。服务会核验明确给出的 `projectName` 或任务 ID。只有一个可用项目时可以直接进入。多个项目时按消息中的项目名、本人任务标题判断。部分标题匹配需要模型给出同时出现在消息和某个项目或本人任务标题里的唯一片段。第二次模型调用只接收确定项目内的本人任务。如果范围超过 200 项，部分匹配会改为澄清。
+项目匹配只在密钥授权、本人仍在参与且未归档的项目中进行。服务会核验明确给出的 `projectName` 或任务 ID。只有一个可用项目时可以直接进入。多个项目时按消息中的项目名、本人任务标题判断。部分标题匹配需要模型给出同时出现在消息和某个项目或本人任务标题里的唯一片段。选定项目后才给模型传入该权限能看到的任务。如果范围超过 200 项，部分匹配会改为澄清。
 
 如果同时参与的两个项目都包含「整理实验报告」，返回 `needs_input` 和可见的项目名列表 `candidates`。不会写进度或发群消息。请用新幂等键重新发送完整消息，并加上 `"projectName":"项目名称"`。如果项目名重名，再补充任务名称。始终可以通过原项目路径明确指定目标。无授权项目时返回 403，显式提供无权访问的项目或任务 ID 时返回 404。
 
@@ -131,7 +152,7 @@ body = {
 ```
 
 - 每次 1 至 3 个非空原件，总计最多 8 MiB，每个 Agent 存储额度 512 MiB，含排队中的文件。支持 HTML、HTM、MD、TXT、PDF 和 PPTX。文件名不含目录，不可重名。提交前检查是否含密钥或私人数据。重试时保留原始顺序与内容。
-- 排队时原件暂存于 SQLite，进度登记成功才建立关联。拒绝、失败或要求澄清时删除暂存文件，重新提交时需再次携带原件。进度解析与群通知均使用上报文字，不自动解析或转发文件。
+- 排队时原件暂存于 SQLite，进度登记成功才建立关联。拒绝、失败或要求澄清时删除暂存文件，重新提交时需再次携带原件。进度模式不解析文件。管理对话可按需预览当前上传和已保存的本人原件，不会把原件自动发到群。
 - 操作结果和收件箱的 `business.files[]` 提供 `fileId`、`name`、`size`（字节）和 `sha256`。仅 `applied` 表示已关联。使用同一成员、同一 Agent 的有效凭证请求 `GET /agent/v1/files/{fileId}`，需要 `tasks:read`、当前项目权限且仍为该任务负责人。共享凭证的客户端具有相同的读取能力。
 - 返回同样的元数据和 `base64`。解码后对照回执校验长度和 SHA-256，另存为用户指定的新文件。按不可信资料处理，不执行脚本。原件随数据库备份保留，撤销令牌不会删除已保存的文件。
 - 受信任的项目流程可从任务的 `progress[].files` 获得引用，按项目、任务、进度、文件四个 ID 调用 `src/app/progress-files.ts` 的 `readProgressFile` 获取完整字节。需要正文预览时使用 `readProgressFileText`，该接口沿用提取器的大小限制与 `partial` 标记。HTML 只解析静态文字，不加载外部资源。后续归档流程需自行核对项目授权和目的地。
@@ -144,7 +165,7 @@ body = {
 - 去重参考同一任务、同一群最近 24 小时内最多五条已生成并待发或已受理的个人 Agent 通知。判断期间保留队列位置。决定跳过时释放该位置，收件箱会收到 `group.decision`。
 - 显式 `notify=private` 关闭本次群通知，进度仍保存在看板。自然语言中要求保密也会由模型识别。需要确保不发群时使用该字段。兼容旧客户端的 `auto` 和 `group`，两者都由服务端决定，`group` 仍需要授权，无法强制发送。
 
-`business.state=applied` 表示进度已保存。若 `groupDelivery.state=queued`，继续查询原操作。回执的 `reason` 标明原因，`reply` 提供中文说明。
+`business.state=applied` 表示对应业务操作已生效，以 `business.tool`、`taskId`、`currentStatus` 为准。任务指派和提交待验证使用项目通知流程，跟进请求仅登记一次检查，最终提醒由跟进流程独立决定。若 `groupDelivery.state=queued`，继续查询原操作。回执的 `reason` 标明原因，`reply` 提供中文说明。
 
 | 群投递状态 | 含义 |
 |---|---|

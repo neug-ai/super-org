@@ -1,3 +1,4 @@
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -81,6 +82,40 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(result.headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(json.loads(local.request.call_args.kwargs["body"]), dict(action="file", fileId=file_id))
         self.assertEqual(self.client.get(BASE + "/files/wrong", headers=self.auth).status_code, 404)
+
+    def test_invitation_is_single_use_and_devices_revoke_independently(self):
+        root = Path(self.directory.name)
+        def invite(n):
+            code = root / str(n)
+            subprocess.check_output([sys.executable, str(Path(__file__).with_name("grants.py")),
+                "invite", "--project", "p", "--member", "a", "--name", "device", "--messages", "--write",
+                "--manage", "--assign", "--out", str(code)], env={**os.environ, "SUPERAGENT_MEMBER_API_DIR": str(root)})
+            self.assertEqual(code.stat().st_mode & 0o777, 0o600)
+            return {"Authorization": "Bearer " + code.read_text().strip()}
+        first, second, expired = [invite(n) for n in range(3)]
+        db = root / "grants.json"
+        entries = json.loads(db.read_bytes())
+        entries[2]["activateBy"] = "2024-01-01T00:00:00Z"
+        db.write_text(json.dumps(entries))
+        def redeem(auth):
+            return create_app(root).test_client().post(BASE + "/activate", headers=auth)
+        self.assertEqual(redeem(expired).status_code, 401)
+        self.assertEqual(self.client.post(BASE + "/devices/revoke", headers=first).status_code, 401)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(redeem, [first] * 4))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 401, 401, 401])
+        active = next(r for r in results if r.status_code == 200)
+        self.assertEqual(active.headers["Cache-Control"], "no-store")
+        token = active.get_json()["token"]
+        self.assertNotIn(token, db.read_text())
+        self.assertNotIn(first["Authorization"].split()[1], db.read_text())
+        bearer = {"Authorization": "Bearer " + token}
+        self.assertEqual(redeem(bearer).status_code, 401)
+        other = redeem(second).get_json()
+        self.assertNotEqual(other["agentId"], active.get_json()["agentId"])
+        self.assertEqual(self.client.post(BASE + "/devices/revoke", headers=bearer).status_code, 200)
+        self.assertEqual(self.client.post(BASE + "/devices/revoke", headers=bearer).status_code, 401)
+        self.assertEqual(json.loads(db.read_text())[0]["agentId"], other["agentId"])
 
     def test_issue_rotate_revoke(self):
         root = Path(self.directory.name)
