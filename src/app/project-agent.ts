@@ -7,7 +7,7 @@ import type { ProjectEvent, ProjectEventDefinition } from '../sources/project-ev
 import type { Effects } from './effects.ts'
 import type { ProjectEvents } from './project-events.ts'
 import type { ProjectPlanner } from './project-planning.ts'
-import { ProjectError } from './projects.ts'
+import { ProjectError, type ProjectTask } from './projects.ts'
 import { currentReview, reviewReference } from './project-deliveries.ts'
 import type { Store } from './store.ts'
 import { recentProjectConversation, webConversation } from './project-conversation-history.ts'
@@ -17,7 +17,8 @@ import { attachmentReply, ProjectAttachments, type AttachmentResult, type Linked
 import { materialReference, referencedAttachments, resolveProjectReferences, type ProjectReferences } from './project-references.ts'
 
 const Call = z.strictObject({ tool: z.string().min(1).max(100), arguments: z.string().max(40000) })
-const Decision = z.strictObject({ calls: z.array(Call).max(8), reply: z.string().max(1800) })
+const replyLimit = 1800
+const Decision = z.strictObject({ calls: z.array(Call).max(8), reply: z.string().max(replyLimit) })
 const Audience = z.strictObject({ mode: z.enum(['participants', 'only', 'silent']), memberIds: z.array(z.string().min(1).max(128)).max(30) })
 const GroupDecision = Decision.extend({ audience: Audience })
 const StoredDecision = Decision.extend({ audience: Audience.optional() })
@@ -66,6 +67,38 @@ interface Reaction {
   tools: readonly string[]
   current(event: ProjectEvent, replyOnly?: boolean): boolean
   work?: { assignee(event: ProjectEvent): string | undefined; tools: readonly string[] }
+}
+
+const taskLabels = { 'in-progress': '进行中', 'in-review': '待验收', todo: '待开始', done: '已完成', cancelled: '已取消' } satisfies Record<ProjectTask['status'], string>
+
+/** Only standalone self-service queries. Leave references, other people and mixed intents to the planner. */
+function ownTaskList(message: ProjectMessage, tasks: readonly ProjectTask[]): z.output<typeof GroupDecision> | undefined {
+  if (!message.actorId || message.mentions || message.quoted || message.inlineQuote || message.quotedPreview ||
+      message.replyToNativeMessageId || message.quotedDocumentLinks || message.reviewId || message.attachments?.length ||
+      message.attachmentOnly || !/^(?:请)?(?:(?:查看|查询|列出)?我(?:的|负责的)任务|我(?:负责|有)哪些任务)[？?。！!]?$/u.test(message.text)) return
+  const mine = tasks.filter(task => task.ownerId === message.actorId)
+  const groups = Object.groupBy(mine, task => task.status)
+  const lines: string[] = []
+  const counts: string[] = []
+  for (const status of Object.keys(taskLabels) as ProjectTask['status'][]) {
+    const group = groups[status]
+    if (!group?.length) continue
+    counts.push(taskLabels[status] + ' ' + group.length + ' 项')
+    for (const task of group) {
+      const due = task.dueDate && status !== 'done' && status !== 'cancelled' ? '（截止 ' + task.dueDate + '）' : ''
+      lines.push('[' + taskLabels[status] + '] ' + task.title.replace(/\s+/gu, ' ') + due)
+    }
+  }
+  let reply = mine.length ? '你在本项目负责 ' + mine.length + ' 项任务，' + counts.join('、') + '。' : '当前项目没有分配给你的任务。'
+  for (const [index, line] of lines.entries()) {
+    const remainder = '\n其余 ' + (lines.length - index) + ' 项请在项目看板查看。'
+    if (reply.length + line.length + 1 + remainder.length > replyLimit) {
+      reply += remainder
+      break
+    }
+    reply += '\n' + line
+  }
+  return { calls: [], reply, audience: { mode: 'only', memberIds: [message.actorId] } }
 }
 
 /** Routes each project message to the selected Agent and persists the entire tool/result conversation. */
@@ -175,6 +208,14 @@ export class ProjectAgent {
     }
     if (run.references?.message && !host.tools.mayReadHistory(run.message)) {
       host.store.atomic(() => this.finish(run, '当前会话的历史读取权限已变更。', true)); return
+    }
+    if (!run.event && canAct && run.turn === 0 && run.instruction === projectMessageReceived.defaults.instruction &&
+        host.channels.supports(run.message.channel.source)) {
+      const decision = ownTaskList(run.message, snapshot.project.tasks)
+      if (decision) {
+        this.saveProposal({ toolVersion: 2, runId, turn: run.turn, revision: snapshot.project.revision, provider: 'board', decision })
+        return
+      }
     }
     const planner = host.planner()
     if (!run.event && canAct && !run.references) {
@@ -306,14 +347,18 @@ export class ProjectAgent {
     }
     host.lifetime.throwIfAborted()
     const failure = decision ? undefined : '这次项目请求暂时无法生成有效处理结果，请稍后重试。'
-    const value = { toolVersion: 2 as const, runId, turn: run.turn, revision: snapshot.project.revision, provider: planner.name,
-      decision: decision ?? { calls: [], reply: failure! }, ...(failure ? { failure } : {}) }
-    host.store.atomic(() => {
-      const current = host.store.get(KV.projects.agentRun(runId))
-      if (!current || current.status !== 'running' || current.turn !== run.turn) return
+    this.saveProposal({ toolVersion: 2, runId, turn: run.turn, revision: snapshot.project.revision, provider: planner.name,
+      decision: decision ?? { calls: [], reply: failure! }, ...(failure ? { failure } : {}) })
+  }
+
+  private saveProposal(value: z.output<typeof Proposed>) {
+    const { store } = this.host
+    store.atomic(() => {
+      const current = store.get(KV.projects.agentRun(value.runId))
+      if (!current || current.status !== 'running' || current.turn !== value.turn) return
       current.pending = value
-      host.store.set(KV.projects.agentRun(runId), current)
-      this.enqueueProposal(value, run.message.projectId)
+      store.set(KV.projects.agentRun(value.runId), current)
+      this.enqueueProposal(value, current.message.projectId)
     })
   }
 

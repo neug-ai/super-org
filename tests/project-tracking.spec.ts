@@ -164,6 +164,39 @@ it.each(['group-api', 'card'] as const)('follows up through Mock DingTalk (%s), 
   assertions()
 })
 
+it('answers an authenticated personal task list from the board once, through the live group session', async () => {
+  const { runtime, say, http, ack, propose, detail, task, upstream } = await pilot('14:00', false, 'card')
+  const revision = detail().revision
+  http.mockClear()
+  await say('mine', '查看我的任务', 'carol')
+  await say('mine', '查看我的任务', 'carol')
+  await runtime.idle()
+  expect(ack).toHaveBeenCalledTimes(2)
+  expect(propose).not.toHaveBeenCalled()
+  expect(detail().revision).toBe(revision)
+  const replies = http.mock.calls.filter(([url]) => !String(url).endsWith('/accessToken'))
+  expect(replies).toHaveLength(1)
+  expect(String(replies[0]![0])).toBe('https://oapi.dingtalk.com/robot/send?fixture')
+  const reply = JSON.parse(String(replies[0]![1]?.body))
+  expect(reply.at).toEqual({ atUserIds: ['carol'], isAtAll: false })
+  expect(reply.text.content).toContain('[待开始] ' + task.title + '（截止 2026-11-20）')
+  expect(reply.text.content).not.toContain(upstream.title)
+  expect(reply.text.content).not.toContain(task.acceptance)
+})
+
+it('leaves qualified and quoted requests to the planner and never lists tasks for an unregistered sender', async () => {
+  const { runtime, say, http, propose, task } = await pilot('14:00', false, 'card')
+  http.mockClear()
+  await say('unknown', '查看我的任务', 'unknown')
+  await runtime.idle()
+  expect(propose).not.toHaveBeenCalled()
+  expect(JSON.stringify(http.mock.calls)).not.toContain(task.title)
+  await say('qualified', '查看我的任务，再提醒我下一步要做什么', 'carol')
+  await say('quoted', '查看我的任务', 'carol', group, '只看刚才讨论的任务')
+  await runtime.idle()
+  expect(propose).toHaveBeenCalledTimes(2)
+})
+
 it.each(['card', 'group-api'] as const)('addresses the people involved in a group reply once in %s mode', async mode => {
   const { task, owner, propose, say, http, runtime, detail } = await pilot('14:00', false, mode)
   const audience = (memberIds: string[], mode = 'participants') => ({ mode, memberIds })
@@ -173,11 +206,9 @@ it.each(['card', 'group-api'] as const)('addresses the people involved in a grou
     if (!ids.length) {
       expect(bodies.some(body => body.at || body.imGroupOpenDeliverModel?.atUserIds)).toBe(false)
       expect(bodies.at(-1)?.text?.content).toBe(text)
-    } else if (mode === 'card') {
-      expect(bodies).toHaveLength(1)
-      expect(bodies[0].imGroupOpenDeliverModel.atUserIds).toEqual(recipients)
-      expect(bodies[0].cardData.cardParamMap).toMatchObject({ flowStatus: '3', msgContent: text })
     } else {
+      if (mode === 'card') expect(bodies).toHaveLength(1)
+      expect(bodies.some(body => body.imGroupOpenDeliverModel)).toBe(false)
       expect(bodies.filter(body => body.at)).toEqual([{ msgtype: 'text', text: { content: `${ids.map(id => '@' + id).join(' ')} ${text}` },
         at: { atUserIds: ids, isAtAll: false } }])
     }
