@@ -205,14 +205,16 @@ it.each([
   expect(request).toHaveBeenCalledTimes(2)
 })
 
-it.each([403, 503, 429])('only falls back to the live native @ webhook on a definite card rejection (HTTP %i)', async status => {
+it.each([200, 410, 503, 429])('uses the live group session first and handles HTTP %i without duplicate mentions', async status => {
   origin.meta.projectDiscussion = true
   const route = dingTalkTrigger(raw, context)!.route
   context.state.set(dingTalkRoute('group'), { ...route, expires: Date.now() + 60_000 })
-  const request = vi.fn(async (url: string | URL, _init?: RequestInit) => {
+  const request = vi.fn(async (url: string | URL, init?: RequestInit) => {
     if (String(url).endsWith('/accessToken')) return Response.json(token)
-    if (String(url) === route.webhook) return Response.json({ errcode: 0 })
-    return Response.json({}, { status })
+    if (String(url) === route.webhook) return Response.json({ errcode: 0 }, { status })
+    const body = JSON.parse(String(init?.body))
+    return Response.json({ success: true, result: { outTrackId: body.outTrackId,
+      deliverResults: [{ spaceType: 'IM_GROUP', spaceId: 'group', success: true, carrierId: 'card' }] } })
   })
   const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'reply.schema')
   const final = { ...mentionNotice({ triggerId: origin.id }), mentions: [
@@ -220,20 +222,57 @@ it.each([403, 503, 429])('only falls back to the live native @ webhook on a defi
   if (status === 429) {
     await expect(bot.send(final)).rejects.toMatchObject({ status })
     expect(request).toHaveBeenCalledTimes(2)
+    expect(String(request.mock.calls[1]![0])).toBe(route.webhook)
     return
   }
   const result = await bot.send(final)
   expect(await bot.send(final)).toEqual(result)
   await bot.send(message({ id: 'late-ack', ticketId: undefined }))
   expect(notify).not.toHaveBeenCalled()
-  if (status === 403) {
-    expect(result).toMatchObject({ transport: 'session-webhook', mentionStatus: 'requested' })
+  expect(String(request.mock.calls[1]![0])).toBe(route.webhook)
+  expect(JSON.parse(String(request.mock.calls[1]![1]?.body))).toMatchObject({
+    msgtype: 'text', text: { content: '@reviewer @owner 请更新任务进度' }, at: { atUserIds: ['reviewer', 'owner'], isAtAll: false },
+  })
+  if (status === 410) {
     expect(request).toHaveBeenCalledTimes(3)
-    expect(JSON.parse(String(request.mock.calls[2]![1]?.body))).toMatchObject({ at: { atUserIds: ['reviewer', 'owner'] } })
+    expect(result).toMatchObject({ transport: 'group-mention-card', mentionStatus: 'requested' })
+    expect(JSON.parse(String(request.mock.calls[2]![1]?.body))).toMatchObject({
+      cardTemplateId: 'reply.schema', imGroupOpenDeliverModel: { atUserIds: { reviewer: 'Reviewer', owner: 'Owner' } },
+    })
   } else {
-    expect(result).toMatchObject({ transport: 'group-mention-card', notDelivered: 'deliveryUnknown' })
     expect(request).toHaveBeenCalledTimes(2)
+    expect(result).toMatchObject(status === 200 ? { transport: 'session-webhook', mentionStatus: 'requested' }
+      : { transport: 'session-webhook', notDelivered: 'deliveryUnknown' })
   }
+})
+
+it('does not resend an ambiguous card reply through a later session', async () => {
+  origin.meta.projectDiscussion = true
+  const request = vi.fn(async (url: string) => url.endsWith('/accessToken') ? Response.json(token)
+    : Response.json({ code: 'ServiceUnavailable' }, { status: 503 }))
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'reply.schema')
+  const final = mentionNotice({ triggerId: origin.id })
+  const result = await bot.send(final)
+  expect(result).toMatchObject({ transport: 'group-mention-card', notDelivered: 'deliveryUnknown' })
+  context.state.set(dingTalkRoute('group'), { ...dingTalkTrigger(raw, context)!.route, expires: Date.now() + 60_000 })
+  expect(await bot.send(final)).toEqual(result)
+  expect(request).toHaveBeenCalledTimes(2)
+})
+
+it.each(['different conversation', 'near expiry', 'wrong host'])('does not send a reply to an unsafe session (%s)', async problem => {
+  origin.meta.projectDiscussion = true
+  const route = dingTalkTrigger(raw, context)!.route
+  context.state.set(dingTalkRoute('group'), { ...route,
+    conversationId: problem === 'different conversation' ? 'other' : 'group',
+    expires: Date.now() + (problem === 'near expiry' ? 1000 : 60_000),
+    webhook: problem === 'wrong host' ? 'https://invalid.example/robot/send' : route.webhook })
+  const request = vi.fn(async (url: string | URL) => String(url).endsWith('/accessToken')
+    ? Response.json(token) : Response.json({}, { status: 503 }))
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch,
+    undefined, undefined, undefined, 'card')
+  const result = await bot.send(mentionNotice({ triggerId: origin.id }))
+  expect(result).toMatchObject({ transport: 'group-mention-card', notDelivered: 'deliveryUnknown' })
+  expect(request.mock.calls.slice(1).map(([url]) => String(url))).toEqual(['https://api.dingtalk.com/v1.0/card/instances/createAndDeliver'])
 })
 
 it('can still mention on a public card if the project template is rejected and the session expired', async () => {

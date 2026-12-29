@@ -20,7 +20,9 @@
 
 工单的首条平台回执创建卡片。后续通过卡片实例更新发送完整 Markdown 正文，完成时保留累计内容。工单处理状态来自执行记录，卡片的「处理中」表示本轮尚在等待结果。
 
-项目群对话在确定最终回复和收件人后投放一张完成卡片。钉钉在[群卡片投放](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk/card_1_0#CreateAndDeliverRequestImGroupOpenDeliverModel)时接收 `atUserIds`，[更新卡片](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk/card_1_0#UpdateCardRequest)只能更新内容等信息。启用自定义回复模板时，系统优先用它同时投放正文和原生 @。只启用主动提醒卡片时，定向回复使用公开模板。升级时已发出「处理中」卡片的在途请求会在定向回复后更新旧卡片的状态。
+项目群对话通过 Stream 接收入站消息并确认接收。最终回复的收件人由项目处理结果决定。对于需要原生 @ 的群回复，优先使用同一群有效的 sessionWebhook，以一条文字消息发送正文和所有收件人。会话地址来自入站消息，无需另行配置。没有 @ 的项目回复仍可使用已发布的卡片模板。升级时已发出「处理中」卡片的在途请求会在定向回复后更新旧卡片的状态。
+
+会话地址不可用或请求明确被拒绝时，定向回复可使用自定义回复模板和已配置的主动投递通道。[群卡片投放](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk/card_1_0#CreateAndDeliverRequestImGroupOpenDeliverModel)支持在首次发送时提供 \`atUserIds\`。[更新卡片](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk/card_1_0#UpdateCardRequest)只更新内容等信息。限流由出站队列处理。已发请求超时、返回 5xx 或缺少可核对的回执时，系统记录投递结果未知，避免改用其他通道重复发送。
 
 状态、消息 ID 和累计正文由钉钉适配器维护，出站队列保存实际投递结果。模板为空时使用常规发送方式。 [沟通事件与发送回执](../docs/events/communication.zh-CN.md)
 

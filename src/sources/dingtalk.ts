@@ -720,14 +720,18 @@ export class DingTalk {
     const robotCode = route?.robotCode ?? this.credentials.clientId
     const proactive = this.proactiveMention === 'group-api' ? 'application-group-api'
       : (this.proactiveMention === 'card' || this.cards) && name ? 'group-mention-card' : undefined
-    const replyCard = projectReply && (this.cards || this.proactiveMention === 'card') && recipients.every(item => item.name)
-    const available = (): DingTalkTransport | undefined => {
-      if (!userId) return
-      if ((triggerId || proactive !== 'application-group-api') && activeSessionWebhook(route)) return 'session-webhook'
-      return proactive
+    // Stream delivers the session URL with the message. Use it before attempting a
+    // card: an ambiguous card response cannot safely fall back to another send.
+    const routes: { transport: DingTalkTransport; template?: string }[] = []
+    if (userId) {
+      if ((triggerId || proactive !== 'application-group-api') && activeSessionWebhook(route))
+        routes.push({ transport: 'session-webhook' })
+      if (projectReply && this.cardTemplateId && recipients.every(item => item.name))
+        routes.push({ transport: 'group-mention-card', template: this.cardTemplateId })
+      if (proactive) routes.push({ transport: proactive })
     }
     const reason = userId ? 'transportUnavailable' : 'accountUnavailable'
-    if (!available() && !allowText) return { mentionStatus: 'unavailable', mentionReason: reason, notDelivered: 'mentionUnavailable' }
+    if (!routes.length && !allowText) return { mentionStatus: 'unavailable', mentionReason: reason, notDelivered: 'mentionUnavailable' }
 
     // Token errors happen before the message request and can still be retried safely.
     const token = await this.accessToken()
@@ -756,26 +760,18 @@ export class DingTalk {
       return transmit(transport, webhook ? `${recipientIds.map(id => `@${id}`).join(' ')} ${body}` : transport === 'group-mention-card' ? body : namedBody,
         true, webhook, undefined, replyTemplate)
     }
-    const mode = available()
-    if (!mode && !allowText) return { mentionStatus: 'unavailable', mentionReason: reason, notDelivered: 'mentionUnavailable' }
     try {
-      if (!mode) return await sendText(reason)
-      // Only a definite rejection permits a different delivery. Never retry the same public card
-      // or turn an uncertain card delivery into a duplicate webhook notification.
-      const triedPublicCard = replyCard && !this.cardTemplateId && mode !== 'group-mention-card'
-      if (replyCard && (this.cardTemplateId || triedPublicCard)) {
-        try { return await native('group-mention-card', this.cardTemplateId) }
+      if (!routes.length) return await sendText(reason)
+      for (const [index, { transport, template }] of routes.entries()) {
+        try { return await native(transport, template) }
         catch (error) {
+          // Only a definite rejection allows us to try a different transport.
+          // Rate limits go back to the ordered outbox, never around it.
           if (!(error instanceof DingTalkDeliveryError) || !error.rejected || error.status === 429) throw error
+          if (!allowText && index === routes.length - 1) throw error
         }
       }
-      try { return await native(mode) }
-      catch (error) {
-        if (!(error instanceof DingTalkDeliveryError) || !error.rejected || error.status === 429) throw error
-        if (mode === 'session-webhook' && proactive && !triedPublicCard && [404, 410].includes(error.status)) return await native(proactive)
-        if (!allowText) throw error
-        return await sendText('providerRejected')
-      }
+      return await sendText('providerRejected')
     } catch (error) {
       const transport = this.context.state.get(attempt)?.transport
       if (error instanceof DingTalkDeliveryError && transport === 'group-mention-card')
@@ -796,7 +792,8 @@ export class DingTalk {
 
   async send(message: OutboundMessage): Promise<SourceDelivery | undefined> {
     const conversation = message.channel.address.conversationId!
-    const route = this.context.state.get(dingTalkRoute(conversation))
+    const saved = this.context.state.get(dingTalkRoute(conversation))
+    const route = saved?.conversationId === conversation ? saved : undefined
     if (message.ticketId) this.context.state.set(tickets(conversation, message.ticketId.slice(0, 12)), message.ticketId)
     const eventLabel = message.channel.address.eventLabel
     const heading = [message.ticketId ? label(message.ticketId) : '', eventLabel ?? ''].filter(Boolean).join(' · ')

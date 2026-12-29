@@ -277,7 +277,7 @@ it('can disable project message handling with JSON and stops proposals disabled 
   expect(h.runtime.projectEvents.list({ projectId: id })[0]).toMatchObject({ status: 'ignored' })
 })
 
-it('turns a member’s close request into one pending review and one completed DingTalk reply with all participants', async () => {
+it.each(['live', 'expired'])('closes to review and sends one DingTalk reply with all participants (%s session)', async session => {
   const { h, projects, id, member, assignee, change, propose } = await pilot()
   change({ kind: 'add-member', memberId: assignee.id })
   const task = change({ kind: 'task', value: { title: '汇总实验', ownerId: assignee.id, acceptance: '全部复测' } }).tasks.at(-1)!
@@ -287,6 +287,7 @@ it('turns a member’s close request into one pending review and one completed D
     if (String(url).endsWith('/accessToken')) return Response.json({ accessToken: 'token', expireIn: 7200 })
     const body = JSON.parse(String(options?.body))
     requests.push({ url: String(url), body })
+    if (String(url).startsWith('https://oapi.dingtalk.com/')) return Response.json({ errcode: 0 })
     return Response.json({ success: true, result: { outTrackId: body.outTrackId,
       deliverResults: [{ spaceType: 'IM_GROUP', spaceId: 'test-group', success: true, carrierId: 'card' }] } })
   }
@@ -311,7 +312,7 @@ it('turns a member’s close request into one pending review and one completed D
     const frame = { headers: { messageId: 'frame' }, data: JSON.stringify({ msgId: 'close', conversationId: 'test-group',
       conversationType: '2', isInAtList: true, chatbotUserId: 'bot', senderStaffId: 'member', senderCorpId: 'test-corp',
       robotCode: 'robot', msgtype: 'text', text: { content: input },
-      sessionWebhook: 'https://oapi.dingtalk.com/robot/send?fixture', sessionWebhookExpiredTime: Date.now() + 60000 }) }
+      sessionWebhook: 'https://oapi.dingtalk.com/robot/send?fixture', sessionWebhookExpiredTime: session === 'live' ? Date.now() + 60000 : 0 }) }
     await receive(frame)
     await receive(frame)
     await h.runtime.idle()
@@ -320,6 +321,13 @@ it('turns a member’s close request into one pending review and one completed D
     expect(current).toMatchObject({ ownerId: assignee.id, status: 'in-review', completedAt: null,
       reviews: [{ status: 'pending', requirements: { acceptance: '全部复测' }, evidence: { summary: expect.stringContaining(input) } }] })
     expect(requests).toHaveLength(1)
+    if (session === 'live') {
+      expect(requests[0]).toMatchObject({ url: 'https://oapi.dingtalk.com/robot/send?fixture',
+        body: { msgtype: 'text', text: { content: expect.stringContaining('请核对待验证的实验结果。') },
+          at: { atUserIds: ['member', 'assignee'], isAtAll: false } } })
+      expect(requests[0]).toMatchObject({ body: { text: { content: expect.stringContaining(current.reviews![0]!.id.slice(0, 8)) } } })
+      return
+    }
     expect(requests[0]).toMatchObject({ url: 'https://api.dingtalk.com/v1.0/card/instances/createAndDeliver',
       body: { cardTemplateId: 'reply.schema', imGroupOpenDeliverModel: { atUserIds: { member: member.name, assignee: assignee.name } },
         cardData: { cardParamMap: { flowStatus: '3', markdown: expect.stringContaining('请核对待验证的实验结果。') } } } })
