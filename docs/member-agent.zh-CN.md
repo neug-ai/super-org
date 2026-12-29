@@ -1,6 +1,6 @@
 # 个人 Agent 接入 Super Org
 
-成员可以从自己的 Agent 查询本人任务、上报进度并读取回执。入口默认关闭。支持一次性激活、分设备私聊、按需检索本人消息、任务管理、交付与验收反馈、保存和取回原件以及项目群通知。最终验收结论和取消仍需人工处理。
+成员可以从自己的 Agent 创建项目、查询本人任务、上报进度并读取回执。入口默认关闭。支持一次性激活、分设备私聊、按需检索本人消息、任务管理、交付与验收反馈、保存和取回原件以及项目群通知。最终验收结论和取消仍需人工处理。
 
 ## 本机部署
 
@@ -73,6 +73,7 @@ server {
 | `POST /devices/revoke` | 撤销本设备 |
 | `GET /me` | 成员、Agent、有效期、权限和可访问项目 |
 | `GET /projects` | 当前授权且未归档的项目 |
+| `POST /projects` | 在授权名册内创建独立项目，返回新项目 ID 和操作回执 |
 | `GET /tasks` | 按项目列出本人在所有授权项目中的任务摘要，调用时无需项目 ID |
 | `GET /projects/{projectId}/tasks` | 本人任务和项目版本 |
 | `GET /projects/{projectId}/tasks/{taskId}` | 本人任务描述、截止日期和验收条件 |
@@ -83,6 +84,39 @@ server {
 | `GET /operations/{operationId}` | 本 Agent 的处理结果和投递状态 |
 | `GET /inbox?after=0` | 读取设备回执和已授权的成员协作消息，一次最多 50 条 |
 | `GET /projects/{projectId}/inbox?after=0` | 只读取指定项目的回执和协作消息 |
+
+### 从个人 Agent 创建独立项目
+
+部署时先同时升级 Super Org、网关和管理命令，再分配下列角色。旧版不能读取包含新权限的授权文件。如需回退，先用新版管理命令关闭这些角色。已有设备默认保持原权限。
+
+| 设备角色 | 允许的操作 |
+|---|---|
+| `off`（默认） | 仅访问管理员直接授权的项目 |
+| `join` | 额外获得 `projects:join`，允许访问创建时点名邀请本人的项目 |
+| `create` | 在 `join` 基础上获得 `projects:create`，可创建项目并选择初始成员 |
+
+角色仅适用于已有 `--manage` 权限的设备。任务指派仍需 `--assign`。签发设备时可传入 `--project-role create` 或 `--project-role join`。已激活的设备可直接修改角色，保留凭证、有效期和已有任务权限。
+
+```sh
+node lib/member-agent.js project-role --role create --agent DEVICE_A
+node lib/member-agent.js project-role --role join --agent DEVICE_B --agent DEVICE_C
+```
+
+在 `GET /me` 或 `GET /projects` 中查看 `canCreateProjects: true` 的项目。它们提供可用于选人的团队名册。仅有一个时可省略 `teamProjectId`。调用 `POST /agent/v1/projects` 时使用个人凭证和 `Idempotency-Key`，示例正文如下。
+
+```json
+{
+  "teamProjectId": "TEAM_PROJECT_ID",
+  "name": "报表质量验证",
+  "objective": "验证导出结果和异常处理",
+  "memberNames": ["张三", "李四"]
+}
+```
+
+- 只有 `name` 必填。可选 `description`、`objective`、`memberNames`、`memberIds`。创建人由凭证确定并自动加入。姓名须在所选团队中唯一，重名时可改用明确的成员 ID。去重后最多 100 人。姓名不唯一、跨团队选择、未知成员或额外字段都会使整次请求失败。
+- 创建成功返回 HTTP 200、`operationId`、`projectId`、`projectName`、`business.state=applied`、`business.tool=project.create` 和 `business.memberCount`。相同请求重试返回原操作。修改正文复用原键或创建与本人可见项目同名的项目会返回 409。任务应另发到 `POST /agent/v1/projects/{新项目 ID}/messages`。
+- 新项目开启个人 Agent 协作，初始任务列表为空，无群绑定或仓库，不会发群消息。受邀成员可通过 `GET /projects` 和收件箱中的 `project.joined` 发现项目，再用 `GET /tasks` 查询本人任务。创建成功不代表成员设备已启用角色或已读。
+- 邀请访问同时校验设备角色、设备对名册项目的直接授权、本人在两个项目的成员身份和归档状态。邀请不能继续传递。移除任一成员身份会清除对应邀请。需要脱离原团队长期访问时，可由管理员通过 `link-project` 单独授权。取消直接关联不会撤销仍然有效的邀请，关闭邀请访问用 `project-role --role off --agent DEVICE_ID`。
 
 ### 用项目 ID 同步个人 Agent
 

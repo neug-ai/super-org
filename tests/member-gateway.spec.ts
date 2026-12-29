@@ -247,3 +247,21 @@ it('links existing device credentials to a project by ID without rotating tokens
   await admin('unlink-project', ...args)
   expect(JSON.parse(read(registry))).toEqual(before)
 })
+
+it('adds and removes team project roles without changing existing credentials or task assignment', async () => {
+  const issue = (name: string, ...role: string[]) => admin('issue', '--member', name, '--project', 'team', '--name', name,
+    '--write', '--messages', '--manage', '--assign', '--out', join(dir, name), ...role)
+  const a = await issue('a')
+  const b = await issue('b', '--project-role', 'join')
+  const before = JSON.parse(read(registry))
+  expect(before[1].scopes).toContain('projects:join')
+  expect(before[1].scopes).not.toContain('projects:create')
+  const first = ['project-role', '--agent', a]
+  await expect(admin(...first, '--agent', randomUUID(), '--role', 'create')).rejects.toThrow()
+  expect(JSON.parse(read(registry))).toEqual(before)
+  await admin(...first, '--role', 'create')
+  expect(JSON.parse(read(registry))[0].scopes).toEqual([...before[0].scopes, 'projects:join', 'projects:create'])
+  await admin(...first, '--role', 'off')
+  expect(JSON.parse(read(registry))).toEqual(before)
+  expect(b).not.toBe(a)
+})

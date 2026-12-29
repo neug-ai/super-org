@@ -207,3 +207,100 @@ it('can enable an existing project by ID and immediately restrict access on scop
   settings(true)
   expect((await scoped()).events).toMatchObject([{ type: 'project.joined' }])
 })
+
+it('creates a standalone project once, then assigns and shares progress through existing devices', async () => {
+  const { alice, ben, chris, p, authorize, projects, message, h } = await setup()
+  const key = randomUUID()
+  const body = { teamProjectId: p.id, name: 'Export', objective: 'Deliver a report', memberNames: ['BEN', 'Alice'], memberIds: [ben.id] }
+  alice.grant.scopes.push('tasks:assign')
+  authorize()
+  expect((await alice.call('/projects', body, key)).status).toBe(403)
+  alice.grant.scopes.push('projects:create')
+  ben.grant.scopes.push('projects:join')
+  chris.grant.scopes.push('projects:join')
+  authorize()
+  const before = projects.detail(p.id)
+  const submit = () => alice.call('/projects', body, key)
+  const responses = await Promise.all([submit(), submit()])
+  expect(responses.map(r => r.status)).toEqual([200, 200])
+  const created = await responses[0]!.json()
+  expect(await responses[1]!.json()).toEqual(created)
+  const id = created.projectId
+  expect(created.business).toMatchObject({ state: 'applied', tool: 'project.create', memberCount: 2 })
+  expect((await alice.call('/projects', { ...body, name: 'Another' }, key)).status).toBe(409)
+  expect((await alice.call('/projects', { ...body, name: 'export' })).status).toBe(409)
+  expect(projects.list()).toHaveLength(3)
+  expect(projects.detail(id)).toMatchObject({ name: 'Export', objective: body.objective, memberIds: [alice.id, ben.id],
+    agentSync: true, repository: null, autoAdvance: false, tasks: [] })
+  expect(projects.detail(id).dingTalkGroup).toBeUndefined()
+  expect(projects.detail(p.id)).toEqual(before)
+  expect(await (await alice.call('/operations/' + created.operationId)).json()).toEqual(created)
+  expect((await ben.call('/operations/' + created.operationId)).status).toBe(404)
+  expect((await (await ben.call('/projects')).json()).projects).toContainEqual({ id, name: 'Export', status: 'active', agentSync: true })
+  expect((await ben.inbox('0', id)).events).toMatchObject([{ type: 'project.joined', projectId: id }])
+  expect((await chris.call('/projects/' + id + '/inbox')).status).toBe(404)
+  expect((await ben.call('/projects', { name: 'Nested' })).status).toBe(403)
+  expect((await alice.call('/projects', { name: 'Nested', teamProjectId: id })).status).toBe(404)
+  expect(h.runtime.store.db.prepare('SELECT COUNT(*) n FROM outbox').get()?.n).toBe(0)
+
+  const decision = { private: false, needsInput: false, reply: '', calls: [{ tool: 'task.create',
+    arguments: JSON.stringify({ title: 'Build report', description: 'Export data', ownerId: ben.id, acceptance: 'one CSV' }) }] }
+  const task = await message('Assign Build report to Ben. Export data as one CSV.', decision, {}, id)
+  expect(task.business).toMatchObject({ state: 'applied', tool: 'task.create' })
+  const taskId = task.business.taskId
+  const path = '/projects/' + id + '/tasks'
+  expect((await (await ben.call(path)).json()).tasks).toMatchObject([{ id: taskId, title: 'Build report' }])
+  const progress = await ben.call(path + '/' + taskId + '/progress', { summary: 'First export ready', workStarted: true })
+  expect((await progress.json()).business.currentStatus).toBe('in-progress')
+  expect((await alice.inbox('0', id)).events).toMatchObject([{ type: 'project.joined' },
+    { type: 'task.applied', business: { taskId } }, { type: 'project.progress', taskId, summary: 'First export ready' }])
+  expect(projects.detail(p.id)).toEqual(before)
+})
+
+it('rejects privileged fields, invalid rosters and out-of-team members without partial writes', async () => {
+  const { alice, ben, p, change, authorize, projects, h } = await setup()
+  alice.grant.scopes.push('projects:create')
+  authorize()
+  const outsider = projects.saveMember({ name: 'Dora', accounts: [] })
+  const duplicate = projects.saveMember({ name: 'BEN', accounts: [] })
+  change(p.id, { kind: 'add-member', memberId: duplicate.id })
+  const body = { name: 'Project', teamProjectId: p.id }
+  expect((await alice.call('/projects', { name: body.name })).status).toBe(400)
+  for (const extra of [{ memberNames: ['Ben'] }, { memberNames: ['Dora'] }, { memberIds: [ben.id, outsider.id] },
+    { dingTalkGroup: 'target' }, { creatorId: ben.id }, { repository: 'group/repo' }, { autoAdvance: true }, { agentSync: false }])
+    expect((await alice.call('/projects', { ...body, ...extra })).status).toBe(400)
+  expect(projects.list()).toHaveLength(2)
+  expect(h.runtime.store.db.prepare('SELECT COUNT(*) n FROM member_project_invitation').get()?.n).toBe(0)
+  expect(h.runtime.store.db.prepare('SELECT COUNT(*) n FROM member_operation').get()?.n).toBe(0)
+  const result = await alice.call('/projects', { ...body, memberIds: [ben.id] })
+  expect(result.status).toBe(200)
+  expect(projects.detail((await result.json()).projectId).memberIds).toEqual([alice.id, ben.id])
+})
+
+it('requires opt-in per device, rechecks the team and removes invitations when either membership ends', async () => {
+  const { alice, ben, chris, p, other, authorize, change } = await setup()
+  ben.grant.scopes.push('projects:create')
+  authorize()
+  const created = await ben.call('/projects', { name: 'Solo team', memberNames: ['Alice', 'Chris'] })
+  expect(created.status).toBe(200)
+  const id = (await created.json()).projectId
+  const access = async (device: typeof alice) => (await device.call('/projects/' + id + '/inbox')).status
+  expect(await access(alice)).toBe(404)
+  alice.grant.scopes.push('projects:join')
+  chris.grant.scopes.push('projects:join')
+  authorize()
+  expect(await access(alice)).toBe(200)
+  alice.grant.projects = [other.id]
+  authorize()
+  expect(await access(alice)).toBe(404)
+  alice.grant.projects.push(p.id)
+  authorize()
+  expect(await access(alice)).toBe(200)
+  change(id, { kind: 'remove-member', memberId: alice.id })
+  change(id, { kind: 'add-member', memberId: alice.id })
+  expect(await access(alice)).toBe(404)
+  change(p.id, { kind: 'remove-member', memberId: chris.id })
+  change(p.id, { kind: 'add-member', memberId: chris.id })
+  expect(await access(chris)).toBe(404)
+  expect(await access(ben)).toBe(200)
+})

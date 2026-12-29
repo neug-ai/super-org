@@ -12,8 +12,9 @@ class UsageError extends Error {}
 const usage = `Set SUPERAGENT_MEMBER_API_DIR to an absolute, private directory.
 node lib/member-agent.js serve [--bind 127.0.0.1:3191] [--certfile CERT --keyfile KEY]
 node lib/member-agent.js invite|issue --member ID --project ID [--project ID] --name NAME --out FILE
-    [--days 30] [--hours 24] [--write] [--messages] [--manage] [--assign] [--notify]
+    [--days 30] [--hours 24] [--write] [--messages] [--manage] [--assign] [--notify] [--project-role create|join]
 node lib/member-agent.js list
+node lib/member-agent.js project-role --agent ID [--agent ID] --role create|join|off
 node lib/member-agent.js link-project|unlink-project --project ID --agent ID [--agent ID]
 node lib/member-agent.js rotate --agent ID --out FILE [--days 30]
 node lib/member-agent.js revoke --agent ID`
@@ -36,18 +37,35 @@ function serve(dir: string, args: string[]) {
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => server.close())
 }
 
+function setProjectRole(scopes: Grant['scopes'], role: string) {
+  if (!['create', 'join', 'off'].includes(role)) throw new UsageError('Expected create, join or off')
+  if (role !== 'off' && !scopes.includes('tasks:manage')) throw new UsageError('Project roles require --manage')
+  const result = scopes.filter(s => s !== 'projects:create' && s !== 'projects:join') as Grant['scopes']
+  if (role !== 'off') result.push('projects:join')
+  if (role === 'create') result.push('projects:create')
+  return result
+}
+
 async function changeAccess(dir: string, action: string, args: string[]) {
-  const { values } = parseArgs({ args, options: { project: { type: 'string' }, agent: { type: 'string', multiple: true } } })
+  const roleChange = action === 'project-role'
+  const { values } = parseArgs({ args, options: {
+    project: { type: 'string' }, role: { type: 'string' }, agent: { type: 'string', multiple: true },
+  } })
   const project = values.project
   const ids = new Set(values.agent)
-  if (!project || !ids.size) throw new UsageError('Supply --project and one or more --agent IDs')
+  if (!ids.size || (roleChange ? !values.role || project : !project || values.role))
+    throw new UsageError('Supply one or more --agent IDs and the expected --role or --project')
   await updateGrants(dir, entries => {
     const devices = entries.filter(g => ids.has(g.agentId))
     if (devices.length !== ids.size) throw new UsageError('Unknown --agent')
     for (const device of devices) {
+      if (roleChange) {
+        device.scopes = setProjectRole(device.scopes, values.role!)
+        continue
+      }
       const projects = new Set(device.projects)
-      if (action === 'link-project') projects.add(project)
-      else projects.delete(project)
+      if (action === 'link-project') projects.add(project!)
+      else projects.delete(project!)
       if (!projects.size) throw new UsageError('Cannot remove the last project. Use revoke to disable a device.')
       device.projects = [...projects]
     }
@@ -59,7 +77,7 @@ async function changeAccess(dir: string, action: string, args: string[]) {
 async function admin(dir: string, action: string, args: string[]) {
   const { values } = parseArgs({ args, options: {
     member: { type: 'string' }, project: { type: 'string', multiple: true }, name: { type: 'string' },
-    write: { type: 'boolean' }, messages: { type: 'boolean' }, manage: { type: 'boolean' },
+    'project-role': { type: 'string' }, write: { type: 'boolean' }, messages: { type: 'boolean' }, manage: { type: 'boolean' },
     assign: { type: 'boolean' }, notify: { type: 'boolean' }, agent: { type: 'string' },
     days: { type: 'string', default: '30' }, hours: { type: 'string', default: '24' }, out: { type: 'string' },
   } })
@@ -93,7 +111,7 @@ async function admin(dir: string, action: string, args: string[]) {
       const invite = action === 'invite'
       const activateBy = invite ? new Date(now + Math.min(hours, days * 24) * 3_600_000).toISOString() : undefined
       entries.push({ agentId, name: values.name, memberId: values.member, projects: values.project,
-        scopes, activateBy, expiresAt, digest: digest(secret, invite) })
+        scopes: setProjectRole(scopes, values['project-role'] ?? 'off'), activateBy, expiresAt, digest: digest(secret, invite) })
       return agentId
     }
     const grant = entries.find(g => g.agentId === values.agent)
@@ -113,10 +131,10 @@ async function main() {
   const [action, ...args] = process.argv.slice(2)
   if (action === '--help') return console.log(usage)
   const dir = process.env.SUPERAGENT_MEMBER_API_DIR?.trim()
-  if (!dir || !isAbsolute(dir) || !action || !['serve', 'link-project', 'unlink-project', 'invite', 'issue', 'list', 'rotate', 'revoke'].includes(action))
+  if (!dir || !isAbsolute(dir) || !action || !['serve', 'project-role', 'link-project', 'unlink-project', 'invite', 'issue', 'list', 'rotate', 'revoke'].includes(action))
     throw new UsageError(usage)
   if (action === 'serve') return serve(dir, args)
-  if (action === 'link-project' || action === 'unlink-project') return changeAccess(dir, action, args)
+  if (action === 'project-role' || action === 'link-project' || action === 'unlink-project') return changeAccess(dir, action, args)
   await admin(dir, action, args)
 }
 
