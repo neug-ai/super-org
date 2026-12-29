@@ -205,3 +205,31 @@ it('refuses a second handler for a kind', () => {
   effects.handle('relay', async () => {})
   expect(() => effects.handle('relay', async () => {})).toThrow('The relay effects already have a handler')
 })
+
+it('limits parallel groups and keeps followers behind a retry without blocking the next group', async () => {
+  const started: string[] = []
+  const first = deferred()
+  const second = deferred()
+  let attempts = 0
+  effects.handle('relay', async (_payload, key) => {
+    started.push(key)
+    if (key === 'a1' && !attempts++) {
+      await first.promise
+      throw new Later('retry')
+    }
+    if (key === 'b1') await second.promise
+  }, { orderedBy: 'text', limit: () => 2, retry: [500, 500] })
+  effects.enqueue('relay', 'a1', relay('a'))
+  for (let i = 2; i <= 25; i++) effects.enqueue('relay', 'a' + i, relay('a'))
+  effects.enqueue('relay', 'b1', relay('b'))
+  effects.enqueue('relay', 'c1', relay('c'))
+  await vi.waitFor(() => expect(started).toEqual(['a1', 'b1']))
+  first.resolve()
+  await vi.waitFor(() => expect(started).toEqual(['a1', 'b1', 'c1']))
+  second.resolve()
+  await effects.idle()
+  expect(started).toHaveLength(3)
+  clock += 500
+  await effects.idle()
+  expect(started.slice(3)).toEqual(Array.from({ length: 25 }, (_, i) => 'a' + (i + 1)))
+})

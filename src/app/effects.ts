@@ -13,6 +13,8 @@ import type { ProjectActionMessage } from './project-actions.ts'
 
 export interface EffectPayloads {
   'project-issue-sync': { id: string }
+  'member-message': { memberId: string; credential: string; routeScope?: string; projectName?: string; text: string; taskId?: string
+    intent: 'ask' | 'apply' | 'progress'; conversationId?: string; replyTo?: string; managed?: boolean; notify: 'private' | 'auto' | 'group' }
   'message-compose': { id: string }
   'project-events': Record<string, never>
   'project-agent': { runId: string }
@@ -44,13 +46,15 @@ interface Handler<K extends EffectKind> {
   retry: readonly [number, number]
   /** Effects run one at a time in queue order, and a failed one holds back later rows of the same kind. */
   ordered: boolean
+  /** Keep FIFO order per payload field, including backoff, while unrelated groups use the remaining slots. */
+  orderedBy?: keyof EffectPayloads[K] & string
   /** When true, repeated failures do not mark the effect kind's health entry as `error` (used when failures are already surfaced on a ticket). */
   quiet: boolean
 }
-type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'quiet'>>
+type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'orderedBy' | 'quiet'>>
 /** `seq` preserves the row's queue position; `generation` increments on payload updates so a running attempt does not delete a newer payload. */
-interface Row { key: string; value: string; seq: number; generation: number; attempts: number; due: number }
-type Task = { kind: EffectKind; key: string; done: Promise<void> }
+interface Row { lane?: string | null; key: string; value: string; seq: number; generation: number; attempts: number; due: number }
+type Task = { lane?: string | null; kind: EffectKind; key: string; done: Promise<void> }
 
 /**
  * Durable SQLite-backed queue that persists side effects inside command transactions and dispatches them after commit.
@@ -79,9 +83,10 @@ export class Effects {
   }
   handle<K extends EffectKind>(kind: K, run: Handler<K>['run'], options: Options<K> = {}): void {
     if (this.handlers.has(kind)) throw new Error(`The ${kind} effects already have a handler`)
+    if (options.orderedBy && options.ordered) throw new Error('Choose one effect ordering strategy')
     this.health.set(kind, this.board.claim(kind))
     const { limit = () => 1, retry = [2000, 60_000], ordered = false, quiet = false } = options
-    this.handlers.set(kind, { run, limit: ordered ? () => Math.min(1, limit()) : limit, retry, ordered, quiet } as unknown as Handler<never>)
+    this.handlers.set(kind, { run, limit: ordered ? () => Math.min(1, limit()) : limit, retry, ordered, orderedBy: options.orderedBy, quiet } as unknown as Handler<never>)
     this.report(kind)
     this.kick()
   }
@@ -117,13 +122,23 @@ export class Effects {
     if (!this.started || this.stopped) return
     for (const [kind, handler] of this.handlers) {
       try {
-        const running = new Set([...this.tasks].filter(task => task.kind === kind).map(task => task.key))
+        const active = [...this.tasks].filter(task => task.kind === kind)
+        const running = new Set(active.map(task => task.key))
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.
         const rows = (handler.ordered
           ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
+          : handler.orderedBy ? this.store.db.prepare(`WITH heads AS (
+              SELECT key, seq, due, json_extract(value, ?) AS lane,
+                row_number() OVER (PARTITION BY json_extract(value, ?) ORDER BY seq) AS position
+              FROM effect WHERE kind = ?
+            ) SELECT e.key, e.value, e.seq, e.generation, e.attempts, e.due, h.lane
+              FROM heads h JOIN effect e ON e.kind = ? AND e.key = h.key
+              WHERE h.position = 1 AND h.due <= ? ORDER BY h.seq LIMIT ?`)
+            .all(`$.${handler.orderedBy}`, `$.${handler.orderedBy}`, kind, kind, this.now(), 16 + running.size)
           : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
             .all(kind, this.now(), 16 + running.size)) as unknown as Row[]
-        const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key))
+        const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key) &&
+          (!handler.orderedBy || !active.some(task => task.lane === row.lane)))
         let room = ready.length ? handler.limit() - running.size : 0
         for (const row of ready) {
           if (room-- <= 0) break
@@ -134,7 +149,7 @@ export class Effects {
     }
   }
   private run(kind: EffectKind, handler: Handler<never>, row: Row): void {
-    const task: Task = { kind, key: row.key, done: Promise.resolve() }
+    const task: Task = { kind, key: row.key, lane: row.lane, done: Promise.resolve() }
     task.done = this.attempt(kind, handler, row)
       .catch((error: unknown) => { this.failed(kind, error) })
       .finally(() => { this.tasks.delete(task); this.kick() })

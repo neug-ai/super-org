@@ -70,7 +70,7 @@ export class ProjectReviews {
     return this.publish(reviewRequested, context, taskId, { ...data, basis: basis(task) })
   }
 
-  deliver(context: ReviewContext, taskId: string, input: z.input<typeof TaskDelivery>, quotedReviewId?: string) {
+  deliver(context: ReviewContext, taskId: string, input: z.input<typeof TaskDelivery>, quotedReviewId?: string, silent = false) {
     context = Context.strip().parse(context)
     const { task } = this.authorize(context, taskId)
     const { outcome, summary, links } = TaskDelivery.parse(input)
@@ -81,11 +81,11 @@ export class ProjectReviews {
     if (outcome) throw new ProjectError(400, '请在原任务的待验证交付版本上记录结论。')
     if (task.executionMode === undefined && context.actorId !== null && task.ownerId !== context.actorId)
       throw new ProjectError(403, '请由任务负责人提交结果。')
-    return this.submit(context, taskId, { summary, links })
+    return this.submit(context, taskId, { summary, links }, silent)
   }
 
   /** A human can ask the team to review the existing work without submitting a result on the owner's behalf. */
-  requestClosure(context: ReviewContext, taskId: string, text: string, quotedReviewId?: string) {
+  requestClosure(context: ReviewContext, taskId: string, text: string, quotedReviewId?: string, silent = false) {
     context = Context.strip().parse(context)
     const { project, task } = this.authorize(context, taskId)
     const actor = project.members.find(member => member.id === context.actorId)
@@ -98,10 +98,12 @@ export class ProjectReviews {
     if (task.reviewOf || !['todo', 'in-progress'].includes(task.status))
       throw new ProjectError(409, '只能为待办或进行中的原任务申请关闭。')
     const progress = task.progress?.at(-1)
-    const summary = [`${actor?.name ?? '本机管理者'}申请关闭任务，待人工核验。原文：${text.trim().slice(0, 8000)}`,
+    const request = `${actor?.name ?? '本机管理者'}申请关闭任务，待人工核验。`
+    // The personal transcript stays private. Include only the existing board facts.
+    const summary = [context.channel.address.personalOperation ? request : request + '原文：' + text.trim().slice(0, 8000),
       progress && `最近登记的进展：${progress.summary.slice(0, 3000)}`].filter(Boolean).join('\n')
     // The originating group gets the review reference and owner mention on the Agent's final reply.
-    return this.submit(context, taskId, { summary, links: [] }, this.host.channels.matches(project, context.channel))
+    return this.submit(context, taskId, { summary, links: [] }, silent || this.host.channels.matches(project, context.channel))
   }
 
   decide(context: ReviewContext, taskId: string, reviewId: string, outcome: ReviewOutcome, reason: string,
@@ -210,7 +212,7 @@ export class ProjectReviews {
     const { context, reviewId, reason, links, reviewerName } = Decision.parse(event.data)
     const { task } = this.authorize(context, event.taskId!)
     const updated = this.projects.decideReview(context.projectId, task.id, reviewId, outcome,
-      { actorId: context.actorId, source: context.channel.source, reason, at: event.recordedAt, ...(links && { links }),
+      { actorId: context.actorId, source: context.channel.address.personalOperation ? 'member-api' : context.channel.source, reason, at: event.recordedAt, ...(links && { links }),
         ...(reviewerName && { reviewerName }) })
     if (outcome === 'feedback') return { status: 'applied' as const }
     const review = currentReview(updated.tasks.find(item => item.id === task.id)!)!
@@ -228,7 +230,7 @@ export class ProjectReviews {
       if (context.channel.source === 'execution') {
         if (this.projects.list().some(project => project.id === context.projectId))
           announce(this.host, this.projects.detail(context.projectId), key('project-review-result', event.id), error.message)
-      } else this.host.notify({ id: key('project-review-result', event.id), channel: context.channel, kind: 'notice', text: error.message })
+      } else if (!context.channel.address.personalOperation) this.host.notify({ id: key('project-review-result', event.id), channel: context.channel, kind: 'notice', text: error.message })
       return { status: 'ignored' as const, reason: error.message }
     }
   }

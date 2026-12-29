@@ -109,7 +109,8 @@ export class ProjectTracking {
     if (!this.host.events.settings(source, trackingRequested.type).enabled) throw new ProjectError(409, '手动进展跟进已在事件设置关闭。')
     const project = this.host.store.get(KV.projects.project(projectId))
     if (!project) throw new ProjectError(404, 'Project not found')
-    const data = Requested.parse({ actorId, messageId, source: channel.source, group: focusParty(channel), focus })
+    const origin = channel.source === 'request' && channel.address.personalOperation && actorId ? 'member-api' : channel.source
+    const data = Requested.parse({ actorId, messageId, source: origin, group: focusParty(channel), focus })
     if (!this.authorized(project, data)) throw new ProjectError(403, '只允许当前项目成员在绑定群里要求跟进。')
     const task = project.tasks.find(item => item.id === taskId)
     if (!task) throw new ProjectError(404, 'Task does not belong to this project')
@@ -127,6 +128,8 @@ export class ProjectTracking {
   recover(): void { this.clock.recover(); this.daily.recover() }
 
   private authorized(project: Project, request: z.output<typeof Requested>): boolean {
+    if (request.source === 'member-api') return !!request.actorId && project.memberIds.includes(request.actorId)
+      && !!this.host.store.get(KV.projects.member(request.actorId))
     if (request.source === 'request') return request.actorId === null
     const bound = request.source === 'dingtalk' ? project.dingTalkGroup : request.source === 'feishu' ? project.feishuChatId : undefined
     return !!request.actorId && !!bound && request.group === bound && project.memberIds.includes(request.actorId)
@@ -180,7 +183,7 @@ export class ProjectTracking {
     return project.members.map(member => {
       const deferredForDaily = event.type === trackingDue.type && this.daily.coversScheduledFollowUp(project, member.id, this.now())
       return { id: member.id, name: member.name, deferredForDaily,
-        channel: deferredForDaily ? undefined : this.host.channels.target(project, member, source) }
+        channel: deferredForDaily ? undefined : this.host.channels.target(project, member, source === 'member-api' ? 'dingtalk' : source) }
     })
   }
 

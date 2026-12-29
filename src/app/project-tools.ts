@@ -36,6 +36,7 @@ export interface ProjectToolContext {
   messageId: string
   operationId: string
   channel: ChannelRef
+  silentReview?: boolean
   reviewId?: string
   text?: string
   mentions?: ProjectMessage['mentions']
@@ -311,14 +312,14 @@ export class ProjectTools {
     this.register(operation('task.request_close', '当前成员明确请求关闭、关掉或结束指定任务时，按当前请求和已有进展申请待验证。无需是负责人。询问、否定、未来计划、取消或作废不适用。不会直接完成任务。',
       z.strictObject({ taskId: id }), (context, { taskId }) => {
         if (context.event) throw new ProjectError(403, '自动事件不能申请关闭任务。')
-        const data = host.reviews.requestClosure(context, taskId, context.text ?? '', context.reviewId)
+        const data = host.reviews.requestClosure(context, taskId, context.text ?? '', context.reviewId, context.silentReview)
         return { summary: data.status === 'in-review' ? '该任务已在待验证，无需重复提交。'
           : data.status === 'disabled' ? '请求验收事件已关闭，任务状态未变。' : '关闭请求已登记，请核对任务是否进入待验证。',
           data, closureTaskId: taskId, participantId: context.actorId ?? undefined }
       }))
     this.register(operation('delivery.submit', '提交实际任务成果和证据，让原任务进入待验证。仅历史关联验收任务在此工具填写 outcome；通常使用 review.decide 记录结论。',
       TaskDelivery.extend({ taskId: id }), (context, { taskId, ...evidence }) => ({
-        summary: '提交已登记，状态以事件处理结果为准。', data: host.reviews.deliver(context, taskId, evidence, context.reviewId),
+        summary: '提交已登记，状态以事件处理结果为准。', data: host.reviews.deliver(context, taskId, evidence, context.reviewId, context.silentReview),
       })))
     this.register(operation('review.decide', '在原任务的指定交付版本记录人工验证反馈（feedback）、通过或退回。反馈保留待验证状态。仅当任务负责人明确代录时提供实际验证人的 reviewerName。引用旧版时不得替换为新版；禁止自行宣布通过。',
       ReviewInput.extend({ taskId: id, reviewId: id }),

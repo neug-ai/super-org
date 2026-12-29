@@ -7,6 +7,7 @@ import { ticketStage, type TicketStage } from '../core/stage.ts'
 import { workerSessionId } from '../executor/dsh.ts'
 import { KV, type Family } from '../kv.ts'
 import type { Health } from '../sources/host.ts'
+import type { ProgressFile } from './progress-files.ts'
 import type { Store } from './store.ts'
 import type { ExecutorLoad } from './views/tickets.ts'
 import { currentReview, deliveryScopeChanged, nextDelivery, type DeliveryEvidence, type ProjectReview, type ReviewEntry, type ReviewOutcome } from './project-deliveries.ts'
@@ -105,7 +106,7 @@ export const ProgressInput = z.strictObject({
   workStarted: z.boolean().optional().describe('Use true only for a report of actual work on the task or a result already produced.'),
 })
 export type ProgressInput = z.input<typeof ProgressInput>
-export interface ProgressOrigin { actorId: string | null; source: string; messageId: string; original?: string }
+export interface ProgressOrigin { actorId: string | null; source: string; messageId: string; original?: string; files?: ProgressFile[] }
 export type TaskProgress = z.output<typeof ProgressInput> & ProgressOrigin & { id: string; author: string; at: string; reportedFor?: string }
 export function effectiveProgress(entries: readonly TaskProgress[] = []): TaskProgress[] {
   const corrected = new Set(entries.map(entry => entry.corrects))
