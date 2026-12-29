@@ -183,3 +183,109 @@ class Collaboration(unittest.TestCase):
                         {"business": {"state": "queued", "tool": "project.create"}, "projectId": "p"}]:
             with patch.object(s, "submit", return_value=receipt), self.assertRaises(s.Problem):
                 s.create_project(self.client, {"name": "Export"})
+
+    def peer_update(self, event=3, task="t", member="ben", project="p", detail="16 cases passed"):
+        return {"eventId": str(event), "projectId": project, "type": "project.progress",
+                "from": {"name": member.title(), "memberId": member, "secret": "discarded"},
+                "taskId": task, "taskTitle": "Same title", "status": "in-progress", "summary": detail,
+                "at": "2026-01-02T10:00:00Z", "blocker": "waiting for review", "files": ["discarded"]}
+
+    def board(self, project_id="p"):
+        return {"operationId": str(uuid.uuid4()), "projectId": project_id,
+                "reply": "Board: Same title done", "business": {"state": "answered"}}
+
+    def test_project_ask_automatically_returns_both_sources_and_preserves_sync(self):
+        import io
+        import sys
+        self.client.events.append(self.peer_update())
+        s.bind_project(self.client, ".", "p", True)
+        old = s.sync_inbox(self.client, "p")
+        self.assertEqual(old["nextCursor"], "3")
+        detail = "已完成第一轮验证。" * 105 + "P2 目标为 5%。"
+        self.client.events.append(self.peer_update(4, task="t2", detail=detail))
+        before = {p.name: p.read_bytes() for p in self.home.glob("inbox-*.json")}
+        board = self.board()
+        real = self.client.call
+
+        def call(path, body=None, key=None):
+            if path.endswith("messages"):
+                self.assertEqual(path, "projects/p/messages")
+                self.assertEqual(body["intent"], "ask")
+                self.assertNotIn(detail, str(body))
+                return board
+            if path.startswith("operations/"):
+                return board
+            return real(path, body, key)
+
+        for args in (["ask", "--project", "alpha"], ["ask"], ["status", board["operationId"], "--with-progress"]):
+            with patch.object(s, "Client", return_value=self.client), patch.object(self.client, "call", side_effect=call), \
+                    patch.object(sys, "argv", ["tool"] + args), patch.object(sys, "stdin", io.StringIO('{"text":"项目进度如何？"}')):
+                result = s.main()
+            self.assertEqual(result["reply"], board["reply"])
+            entries = result["sharedProgress"]["entries"]
+            self.assertEqual([e["taskId"] for e in entries], ["t2", "t"])
+            self.assertEqual(entries[0]["summary"], detail)
+            self.assertEqual(entries[0]["statusAtReport"], "in-progress")
+            self.assertNotIn("discarded", str(result))
+            self.assertNotIn("test content", str(result))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.home.glob("inbox-*.json")})
+        self.assertEqual([e["eventId"] for e in s.sync_inbox(self.client, "p")["events"]], ["4"])
+
+    def test_query_pages_by_sequence_and_filters_using_ids_not_titles(self):
+        self.client.events = [self.peer_update(i, detail="obsolete") for i in range(1, 51)]
+        self.client.events.extend([self.peer_update(51, detail="new"),
+                                   self.peer_update(52, member="chris"), self.peer_update(53, task="other")])
+        query = lambda **kw: s.with_progress(self.client, self.board(), **kw)["sharedProgress"]
+        self.assertEqual(query()["total"], 3)
+        self.assertIn("projects/p/inbox?after=50", self.client.calls)
+        self.assertEqual(query(member="BEN")["total"], 2)
+        self.assertEqual([e["summary"] for e in query(task_id="t", member="ben")["entries"]], ["new"])
+        self.assertEqual(query(task_id="unknown")["state"], "empty")
+        self.assertFalse(list(self.home.glob("inbox-*")))
+
+    def test_query_does_not_fetch_other_projects_or_private_events(self):
+        self.client.events = [self.peer_update(5, project="q", detail="wrong project"),
+                              {"eventId": "6", "projectId": "p", "type": "message.result", "reply": "secret"}]
+        data = {"events": self.client.events, "nextCursor": "6"}
+        with patch.object(self.client, "call", side_effect=[{"agentId": "device", "projects": self.client.projects}, data]):
+            progress = s.with_progress(self.client, self.board())["sharedProgress"]
+            self.assertEqual(progress["state"], "empty")
+            self.assertEqual(progress["entries"], [])
+        self.assertEqual(s.with_progress(self.client, self.board("q"))["sharedProgress"]["state"], "disabled")
+        self.assertFalse(any("inbox" in path for path in self.client.calls))
+        with self.assertRaises(s.Problem):
+            s.with_progress(self.client, self.board("q"), selected="p")
+        for state in ("queued", "failed", "rejected", "applied"):
+            receipt = dict(self.board(), business={"state": state})
+            self.assertEqual(s.with_progress(self.client, receipt), receipt)
+        receipt = self.board("")
+        self.assertEqual(s.with_progress(self.client, receipt), receipt)
+
+    def test_progress_unavailable_preserves_board_without_claiming_empty(self):
+        for problem in (TimeoutError(), s.Problem("private cause"), ValueError()):
+            with patch.object(self.client, "call", side_effect=problem):
+                result = s.with_progress(self.client, self.board())
+            self.assertEqual(result["reply"], self.board()["reply"])
+            self.assertEqual(result["sharedProgress"]["state"], "unavailable")
+            self.assertNotIn("private cause", str(result))
+        with patch.object(self.client, "call", return_value={"agentId": "other", "projects": self.client.projects}) as call:
+            self.assertEqual(s.with_progress(self.client, self.board())["sharedProgress"]["state"], "unavailable")
+            call.assert_called_once_with("me")
+
+    def test_progress_pages_are_complete_and_do_not_repeat(self):
+        self.client.events = [self.peer_update(i, task="t%d" % i) for i in range(1, 13)]
+        a = s.shared_progress(self.client, "p")
+        b = s.shared_progress(self.client, "p", page=2)
+        self.assertTrue(a["more"])
+        self.assertFalse(b["more"])
+        self.assertEqual([int(e["eventId"]) for e in a["entries"] + b["entries"]], list(range(12, 0, -1)))
+
+    def test_board_only_never_reads_peer_reports(self):
+        import io
+        import sys
+        receipt = self.board()
+        with patch.object(s, "Client", return_value=self.client), patch.object(s, "submit", return_value=receipt), \
+                patch.object(sys, "argv", ["tool", "ask", "--project", "Alpha", "--board-only"]), \
+                patch.object(sys, "stdin", io.StringIO('{"text":"项目成员有哪些？"}')):
+            self.assertEqual(s.main(), receipt)
+        self.assertFalse(any("inbox" in path for path in self.client.calls))

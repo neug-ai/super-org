@@ -1,4 +1,4 @@
 interface:
   display_name: "Super Org 进度同步"
-  short_description: "创建项目并选择成员，同步进展，收取建议和管理任务"
+  short_description: "自动汇总看板和成员进展，创建项目，管理任务与交付"
   default_prompt: "使用 $superorg-sync 检查本次工作，整理一条进度摘要并告诉我是否需要同步。"
