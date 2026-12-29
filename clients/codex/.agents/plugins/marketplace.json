@@ -1,0 +1,20 @@
+{
+  "name": "superorg-local",
+  "interface": {
+    "displayName": "Super Org 本地插件"
+  },
+  "plugins": [
+    {
+      "name": "superorg",
+      "source": {
+        "source": "local",
+        "path": "./plugins/superorg"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

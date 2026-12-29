@@ -1,0 +1,22 @@
+{
+  "name": "superorg",
+  "version": "0.7.0",
+  "description": "查询项目进度时自动汇总看板和成员已分享的详细进展，支持项目创建、任务分派、进度上报与定向建议。",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Super Org",
+    "shortDescription": "查询项目和成员进展，管理任务与交付",
+    "longDescription": "查询项目进度时结合任务看板与同事已分享的进展，保留关键数据、阻塞和下一步。支持项目注册、任务指派、定向建议、原件上传下载和验收反馈。",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "帮我查一下 Super Org 中我负责的任务。",
+      "根据这次工作整理一条进度草稿，先不要发送。",
+      "把本次已验证的进展同步到 Super Org，并告诉我是否通知了项目群。",
+      "这个项目目前进展如何？按任务列出负责人、详细进展和阻塞。"
+    ]
+  }
+}
