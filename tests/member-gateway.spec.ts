@@ -234,3 +234,34 @@ it('runs activation, task discovery, progress with original file, receipts and r
   expect((await revoke(secret)).status).toBe(200)
   expect((await get(filePath)).status).toBe(401)
 })
+
+it('links existing device credentials to a project by ID without rotating tokens or changing scopes', async () => {
+  const ids = await Promise.all(['a', 'b'].map(member => admin('issue', '--member', member, '--project', 'first',
+    '--name', 'laptop', '--out', join(dir, member))))
+  const before = JSON.parse(read(registry))
+  const args = ['--project', 'new', ...ids.flatMap(id => ['--agent', id])]
+  await expect(admin('link-project', ...args, '--agent', randomUUID())).rejects.toThrow('Unknown')
+  expect(JSON.parse(read(registry))).toEqual(before)
+  for (let i = 0; i < 2; i++) await admin('link-project', ...args)
+  expect(JSON.parse(read(registry))).toEqual(before.map((entry: object) => ({ ...entry, projects: ['first', 'new'] })))
+  await admin('unlink-project', ...args)
+  expect(JSON.parse(read(registry))).toEqual(before)
+})
+
+it('adds and removes team project roles without changing existing credentials or task assignment', async () => {
+  const issue = (name: string, ...role: string[]) => admin('issue', '--member', name, '--project', 'team', '--name', name,
+    '--write', '--messages', '--manage', '--assign', '--out', join(dir, name), ...role)
+  const a = await issue('a')
+  const b = await issue('b', '--project-role', 'join')
+  const before = JSON.parse(read(registry))
+  expect(before[1].scopes).toContain('projects:join')
+  expect(before[1].scopes).not.toContain('projects:create')
+  const first = ['project-role', '--agent', a]
+  await expect(admin(...first, '--agent', randomUUID(), '--role', 'create')).rejects.toThrow()
+  expect(JSON.parse(read(registry))).toEqual(before)
+  await admin(...first, '--role', 'create')
+  expect(JSON.parse(read(registry))[0].scopes).toEqual([...before[0].scopes, 'projects:join', 'projects:create'])
+  await admin(...first, '--role', 'off')
+  expect(JSON.parse(read(registry))).toEqual(before)
+  expect(b).not.toBe(a)
+})

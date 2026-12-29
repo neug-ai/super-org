@@ -8,7 +8,7 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
-import type { Member, MemberInput, ProgressInput, ProjectChange, ProjectDetail, ProjectExecution, ProjectInput, ProjectSummary, ProjectTicket, TaskProgress } from './projects.ts'
+import type { Member, MemberInput, ProgressInput, ProjectChange, ProjectDetail, ProjectExecution, ProjectRegistration, ProjectSummary, ProjectTicket, TaskProgress } from './projects.ts'
 import type { ProjectPlanResult } from './project-planning.ts'
 import type { RobotAgentSettings } from '../harness/robot-agents.ts'
 import type { ProjectEvents, ProjectWorkflowConfig } from './project-events.ts'
@@ -50,7 +50,7 @@ export interface Api {
   'PUT projects/workflow': { body: { revision: number; config: Partial<ProjectWorkflowConfig> }; response: ReturnType<ProjectEvents['view']> }
   'PUT projects/workflow/sources/:source': { body: { revision: number; config: ProjectWorkflowConfig['sources'][string] }; response: ReturnType<ProjectEvents['view']> }
   'GET projects/events': { query: { projectId?: string; workspaceOnly?: boolean; limit?: number }; response: ProjectEvent[] }
-  'POST projects': { body: ProjectInput; response: ProjectDetail }
+  'POST projects': { body: ProjectRegistration; response: ProjectDetail }
   'GET projects/issue': { query: { url: string; projectId?: string }; response: { url: string; title: string } }
   'GET projects/execution': { response: ProjectExecution & { deliveryReviewAvailable: boolean; reviewMemberId?: string } }
   'GET projects/agents': { response: RobotAgentSettings | null }

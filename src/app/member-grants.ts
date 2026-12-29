@@ -8,7 +8,7 @@ export const memberApiId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
 const credential = z.strictObject({
   agentId: z.uuid(), memberId: memberApiId, name: z.string().min(1).max(80), expiresAt: z.iso.datetime(),
   activateBy: z.iso.datetime().optional(), digest: z.string().regex(/^[a-f0-9]{64}$/), projects: z.array(memberApiId).min(1).max(50),
-  scopes: z.array(z.enum(['tasks:read', 'progress:write', 'group:notify', 'messages:send', 'tasks:manage', 'tasks:assign'])),
+  scopes: z.array(z.enum(['tasks:read', 'progress:write', 'group:notify', 'messages:send', 'tasks:manage', 'tasks:assign', 'projects:create', 'projects:join'])),
 })
 const credentials = z.array(credential).max(1000)
 export type Grant = z.output<typeof credential>

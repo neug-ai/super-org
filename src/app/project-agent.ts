@@ -164,9 +164,12 @@ export class ProjectAgent {
       ...taskProgressGuidance, ...closureGuidance,
       '只可从 tools 选择操作。参数 arguments 是符合对应 schema 的 JSON 字符串。一次最多一项写入。只读查询可以先搜索当前私聊历史。',
       'intent=ask 只能查询。apply 允许按用户要求登记进度、创建或更新任务。没有匹配任务不能自动创建。成员或任务不唯一时列出选项，needsInput=true 并追问。不能猜 ID。',
+      '若提供 project.suggest，成员提交可供同事改进的建议时，判断是否值得同步。明确点名一人或能由消息中的唯一任务标题确定负责人时，可用它定向分享，不登记成进度，不发群。只摘录本条消息中的建议原文。',
+      '闲聊、个人草稿、只问不发、保密内容不得转发。对象不明确先追问，不能根据私聊历史猜接收人。只发给个人 Agent 且不发群可用 project.suggest。',
       '新建任务要有明确负责人和可核对交付。指派给别人要明确点名。修改只提供变化字段。负责人明确提交完整交付和依据时用 delivery.submit，阶段成果用 progress.record。',
       '只能用 review.decide 记录 feedback。验收通过、退回和取消需由人去钉钉或管理面板确认，不能转换成其它写操作。',
-      '只登记、不发群、保密时 private=true。进度摘要仅提取本次确认的事实，不含凭证、路径或敏感内容。附件原件由系统保存，预览可能不完整。',
+      'private=true 表示完全不向其他人分享。project.suggest 只投递个人收件箱，绝不发群。调用它时必须返回 private=false，即使 canNotify=false 或只要求私发给指定同事。canNotify 仅控制群通知。',
+      '仅本人可见、只登记或保密时 private=true，不能调用 project.suggest。登记进度时若要求不发群也用 private=true。摘要只提取本次确认的事实，不含凭证、路径或敏感内容。附件预览可能不完整。',
       '工具操作是否成功以服务端回执为准。不能自行声称操作完成、通知已发送。无需写入时返回空 calls 和简短中文答复。',
       JSON.stringify(context),
     ].join('\n')

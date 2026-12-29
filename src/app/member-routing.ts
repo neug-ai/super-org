@@ -7,7 +7,8 @@ const { $schema: _draft, ...schema } = z.toJSONSchema(selection)
 const normalize = (text: string) => text.normalize('NFKC').toLowerCase().trim().replace(/\s+/gu, ' ')
 
 /** Avoid matching names such as "app" inside "happy". CJK text need not use spaces between words. */
-function mentions(text: string, label: string) {
+export function mentions(input: string, label: string) {
+  const text = normalize(input)
   const term = normalize(label)
   if (!term) return false
   const word = /[a-z0-9_]/u

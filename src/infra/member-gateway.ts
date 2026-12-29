@@ -25,9 +25,10 @@ function route(path: string) {
   if (file) return { action: 'file', fileId: file[1]!.toLowerCase() }
   const operation = /^operations\/([^/]+)$/.exec(path)
   if (operation) return { action: 'operation', operationId: operation[1] }
-  const match = /^projects\/([\w-]{1,128})\/(messages|tasks(?:\/([\w-]{1,128})(\/progress)?)?)$/.exec(path)
+  const match = /^projects\/([\w-]{1,128})\/(messages|inbox|tasks(?:\/([\w-]{1,128})(\/progress)?)?)$/.exec(path)
   if (!match) return
   const [, projectId, resource, taskId, progress] = match
+  if (resource === 'inbox') return { action: 'inbox', projectId }
   if (resource === 'messages') return { action: 'message', projectId }
   return { action: progress ? 'progress' : 'tasks', projectId, taskId }
 }
@@ -56,11 +57,13 @@ async function handle(dir: string, req: IncomingMessage): Promise<Result> {
   const url = req.url ?? ''
   const separator = url.indexOf('?')
   const path = separator < 0 ? url : url.slice(0, separator)
-  const command = path.startsWith(base) && route(path.slice(base.length))
+  const command = req.method === 'POST' && path === base + 'projects'
+    ? { action: 'createProject' } : path.startsWith(base) && route(path.slice(base.length))
   if (!command) return error(404, 'not_found')
   const { action } = command
   const device = action === 'activate' || action === 'revoke'
-  const submit = action === 'message' || action === 'progress'
+  const upload = action === 'message' || action === 'progress'
+  const submit = upload || action === 'createProject'
   if (req.method !== (device || submit ? 'POST' : 'GET')) return error(405, 'method_not_allowed')
   const authorization = req.headers.authorization ?? ''
   const secret = bearer(authorization)
@@ -68,7 +71,7 @@ async function handle(dir: string, req: IncomingMessage): Promise<Result> {
     return error(401, device ? 'invalid_credential' : 'invalid_token')
   const params = new URLSearchParams(separator < 0 ? '' : url.slice(separator + 1))
   const size = Number(req.headers['content-length'] ?? 0)
-  if (size > (submit ? maxUpload : maxBody)) return tooLarge
+  if (size > (upload ? maxUpload : maxBody)) return tooLarge
   if (device) {
     try {
       const body = await exchange(dir, secret, action === 'revoke')
@@ -80,7 +83,7 @@ async function handle(dir: string, req: IncomingMessage): Promise<Result> {
     const cursor = params.get('after') ?? '0'
     if (params.getAll('after').length > 1 || !/^\d{1,16}$/.test(cursor) || !Number.isSafeInteger(Number(cursor)))
       return error(400, 'invalid_cursor')
-    return call(socket, authorization, { action, after: Number(cursor) })
+    return call(socket, authorization, { ...command, after: Number(cursor) })
   }
   if (action === 'tasks' && (params.getAll('assignee').length > 1 || (params.get('assignee') ?? 'me') !== 'me')) return invalid
   if (!submit) return call(socket, authorization, command)

@@ -75,7 +75,8 @@ function IssueField({ t, url }: Basic & { url?: string | null }) {
     <Input name="issueUrl" type="url" aria-describedby="dt-task-issue-help" defaultValue={url ?? ''} placeholder="https://github.com/owner/repo/issues/42" />
   </Field><p id="dt-task-issue-help" className="dt-hint">{t('project.issueOptionalHelp')}</p></div>
 }
-function ProjectFields({ t, project }: Basic & { project?: Project }) {
+function ProjectFields({ t, project, directory }: Basic & { project?: Project; directory?: Member[] }) {
+  const people = directory?.filter(member => !isProjectAgent(member))
   const [tracking, setTracking] = useState(!!project?.tracking)
   return <>
     <fieldset className="dt-project-settings-group">
@@ -88,6 +89,19 @@ function ProjectFields({ t, project }: Basic & { project?: Project }) {
         defaultValue={project?.objective} maxLength={8000} /></Field>
       <Field label={t('project.description')}><textarea className="dt-textarea" rows={3} name="description"
         defaultValue={project?.description} maxLength={8000} /></Field>
+    </fieldset>
+    <fieldset className="dt-project-settings-group">
+      <legend>{t('project.members')}</legend>
+      {project && <p className="dt-hint">{t('project.identifier')} <code>{project.id}</code></p>}
+      {!!people?.length && <div className="dt-project-roster">{people.map(member => <label key={member.id}>
+        <input type="checkbox" name="memberIds" value={member.id} />
+        <span>{member.name}{people.some(m => m.id !== member.id && m.name === member.name) && ' · ' + member.id.slice(0, 8)}</span>
+      </label>)}</div>}
+      {people?.length === 0 && <p className="dt-hint">{t('project.directoryEmpty')}</p>}
+      <div className="dt-project-settings-option"><label className="dt-work-status">
+        <input type="checkbox" name="agentSync" defaultChecked={project?.agentSync ?? false} />
+        <span>{t('project.agentSync')}</span>
+      </label><p className="dt-hint">{t('project.agentSyncHelp')}</p></div>
     </fieldset>
     <fieldset className="dt-project-settings-group">
       <legend>{t('project.settings.integrations')}</legend>
@@ -129,7 +143,7 @@ function ProjectFields({ t, project }: Basic & { project?: Project }) {
 const projectValue = (data: FormData) => ({
   name: field(data, 'name'), objective: field(data, 'objective'), description: field(data, 'description'),
   repository: optional(data, 'repository'), dingTalkGroup: optional(data, 'dingTalkGroup'), feishuChatId: optional(data, 'feishuChatId'),
-  autoAdvance: data.has('autoAdvance'),
+  autoAdvance: data.has('autoAdvance'), agentSync: data.has('agentSync'),
   tracking: data.has('tracking') ? { timeZone: field(data, 'trackingZone'), times: field(data, 'trackingTimes').split(/[\s,，]+/).filter(Boolean),
     workHours: { start: field(data, 'trackingStart'), end: field(data, 'trackingEnd') } } : null,
   dailyProgress: field(data, 'dailyMorning') || field(data, 'dailyEvening') ? {
@@ -993,9 +1007,9 @@ export function ProjectsPage({ t, call, openTicket, openExecution }: Basic & { c
         </section> : !issue && <p className="dt-hint">{t('loading')}</p>}
     </div>
     {creating && <Editor t={t} title={t('project.create')} close={() => setCreating(false)} save={async data => {
-      const project = await call('POST projects', { body: projectValue(data) })
+      const project = await call('POST projects', { body: { ...projectValue(data), memberIds: data.getAll('memberIds').map(String) } })
       setSelected(project.id); setSection('tasks'); setArea('project'); await projects.reload()
-    }}><ProjectFields t={t} /></Editor>}
+    }}><ProjectFields t={t} directory={directory.data} /></Editor>}
     {member !== undefined && <Editor t={t} title={t(member ? 'project.editMember' : 'project.newMember')} close={() => setMember(undefined)}
       save={async data => { const body = memberValue(data)
         if (member) await call('PUT members/:id', { id: member.id, body })
