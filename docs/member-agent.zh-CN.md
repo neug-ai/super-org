@@ -4,28 +4,26 @@
 
 ## 本机部署
 
-使用现有 headless Super Org、Python 3.10+、Gunicorn 和 Flask。Flask 负责兑换激活码、撤销本设备，其余固定业务操作通过本机 Unix Socket 交给 Super Org。所有业务写入共用 Super Org 中的项目规则、数据库和通知队列。不要转发管理面板。
+个人 Agent 网关和设备授权命令与 Super Org 共用 Node.js 环境和构建产物。网关负责兑换激活码、撤销本设备，其余固定业务操作通过本机 Unix Socket 交给 headless Super Org。所有业务写入共用 Super Org 中的项目规则、数据库和通知队列。不要转发管理面板。
 
 1. 在本机管理面板确认成员、项目及任务负责人，取对应 ID。一个密钥绑定一个成员和一个个人 Agent，可限定多个项目。服务每次都校验实际项目成员身份。
 2. 在项目根目录执行以下步骤。用当前系统账号运行两个服务，选择仅限本账号访问的目录。目录绝对路径应尽量短，含 `/member.sock` 的 UTF-8 路径须在 100 字节以内。
 
 ```sh
 export SUPERAGENT_MEMBER_API_DIR="$HOME/.super-org-members"
-python3 -m venv scripts/member-agent/.venv
-scripts/member-agent/.venv/bin/pip install -r scripts/member-agent/requirements.txt
-python3 scripts/member-agent/grants.py invite \
+pnpm build
+node lib/member-agent.js invite \
   --name laptop --member MEMBER_ID --project PROJECT_ID --days 7 \
   --messages --write --manage --hours 24 --out "$HOME/member-agent-invite"
 ```
 
-3. 将同一个 `SUPERAGENT_MEMBER_API_DIR` 绝对路径配置到 Super Org 的环境，构建并按已有部署方式重启 headless 服务。日志出现 `member_api_ready` 后再启动 Flask。已有运行实例使用同一个状态目录时，不能再启动第二个实例。
+3. 将同一个 `SUPERAGENT_MEMBER_API_DIR` 绝对路径配置到 Super Org 的环境，按已有部署方式重启 headless 服务。日志出现 `member_api_ready` 后再用相同的环境变量启动网关。已有运行实例使用同一个状态目录时，不能再启动第二个实例。
 
 ```sh
-scripts/member-agent/.venv/bin/gunicorn --bind 127.0.0.1:3191 \
-  --workers 2 --threads 4 --no-control-socket --chdir scripts/member-agent 'gateway:create_app()'
+node lib/member-agent.js serve --bind 127.0.0.1:3191
 ```
 
-4. 公网使用 HTTPS 反向代理。为成员 API 单独设置域名或监听端口。限制来源请求频率和连接数，禁用请求体和凭证日志，只转发成员路径。以下为 Nginx 示例，证书与域名按实际部署替换。
+4. 网关默认监听本机回环地址。直接监听其他 IP 时必须同时指定 `--certfile CERT.pem --keyfile KEY.pem` 启用 HTTPS。公网部署建议使用 HTTPS 反向代理。为成员 API 单独设置域名或监听端口。限制来源请求频率和连接数，禁用请求体和凭证日志，只转发成员路径。以下为 Nginx 示例，证书与域名按实际部署替换。
 
 ```nginx
 # Inside http {}
@@ -47,6 +45,10 @@ server {
 }
 ```
 
+### 已有部署升级
+
+先停止旧网关和旧的授权管理命令，保留原有的 `SUPERAGENT_MEMBER_API_DIR`、`grants.json`、证书和对外地址。重新构建后按第 3 步启动，并替换进程管理器中的网关命令。新旧版本使用不同的文件锁，避免同时写入。仍在有效期内的激活码和设备 Token 可继续使用，无需重新签发或重装客户端。
+
 ### 凭证管理
 
 每位成员的每台设备单独签发一次 `invite`。上面的命令输出设备 Agent ID，把一次性激活码写到新文件。默认激活窗口 24 小时，`--hours` 可取 1 至 168，小于等于设备有效期。`--days` 从签发时开始计算，默认 30 天。新设备须用新码，不能将同一码转发给多人。
@@ -57,9 +59,9 @@ server {
 - 兼容直接签发设备 Token 的 `issue` 命令。该命令输出 Agent ID，将密钥写到指定的新文件，权限为 0600。通过安全渠道交给对应成员，客户端从凭证存储中读取。禁止把密钥贴入对话、命令参数、仓库、URL 或模型提示词。服务端只保存验证摘要。授权条目存储在 0700 目录中的 `grants.json`，写入使用文件锁和原子替换。
 
 - 默认只读本人任务。`--messages` 允许调用项目模型，`--write` 允许上报本人进度，`--notify` 允许将其同步到项目绑定的钉钉群。按需授予权限。
-- 用 `python3 scripts/member-agent/grants.py list` 查看本机登记。用 `rotate --agent AGENT_ID --out NEW_FILE --days 7` 轮换，用 `revoke --agent AGENT_ID` 撤销。轮换保留 Agent ID。旧凭证提交但尚未执行完的模型操作需重新核验。已经提交的进度及其待发通知仍会保留。
+- 用 `node lib/member-agent.js list` 查看本机登记。用 `rotate --agent AGENT_ID --out NEW_FILE --days 7` 轮换，用 `revoke --agent AGENT_ID` 撤销。轮换保留 Agent ID。旧凭证提交但尚未执行完的模型操作需重新核验。已经提交的进度及其待发通知仍会保留。
 - 单 Agent 每分钟最多 120 个请求，其中进度和自然语言提交合计最多 12 个。重启服务会重置内存限流计数。代理层还需限制未认证流量。
-- 关闭入口时先停用代理和 Flask，处理待执行消息后移除 Super Org 的环境配置并重启。将本机数据和授权目录纳入备份与访问控制。当前版本持续保留请求结果与收件箱事件。
+- 关闭入口时先停用代理和网关，处理待执行消息后移除 Super Org 的环境配置并重启。将本机数据和授权目录纳入备份与访问控制。当前版本持续保留请求结果与收件箱事件。
 
 ## API 约定
 
@@ -136,18 +138,19 @@ HTTP 202 表示已持久化并排队。每 2 秒查询一次 `GET /operations/{o
 
 ### 随进度保存原件
 
-自然语言上报（`intent=apply`）与结构化上报均支持可选的 `files` 数组。只读问题不接收文件。示例使用 Python 构造请求正文。
+自然语言上报（`intent=apply`）与结构化上报均支持可选的 `files` 数组。只读问题不接收文件。以下示例使用 Node.js 内置模块构造请求正文。
 
-```python
-import base64, hashlib
-from pathlib import Path
+```js
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 
-path = Path("review.html")
-data = path.read_bytes()
-body = {
-    "intent": "apply", "text": "请登记架构设计任务进展，第二版评审稿已完成。",
-    "files": [{"name": path.name, "sha256": hashlib.sha256(data).hexdigest(),
-               "base64": base64.b64encode(data).decode("ascii")}],
+const path = 'review.html'
+const data = await readFile(path)
+const body = {
+  intent: 'apply', text: '请登记架构设计任务进展，第二版评审稿已完成。',
+  files: [{ name: basename(path), sha256: createHash('sha256').update(data).digest('hex'),
+    base64: data.toString('base64') }],
 }
 ```
 
@@ -180,6 +183,5 @@ body = {
 ### 自动化测试
 
 ```sh
-pnpm test tests/member-api.spec.ts
-scripts/member-agent/.venv/bin/python -B scripts/member-agent/test_gateway.py
+pnpm test tests/member-api.spec.ts tests/member-gateway.spec.ts
 ```

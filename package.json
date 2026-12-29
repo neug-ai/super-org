@@ -27,9 +27,7 @@
     "prompts",
     "skills",
     "scripts/export-github-admins",
-    "scripts/aliding-calendar-actions.py",
-    "scripts/member-agent/*.py",
-    "scripts/member-agent/requirements.txt"
+    "scripts/aliding-calendar-actions.py"
   ],
   "dsh": {
     "bundle": {

@@ -1,7 +1,7 @@
 /** A member-scoped API. No request can acquire the local operator identity or select an IM destination. */
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { bearer, matchingGrant, memberApiId as id, readGrants, type Grant } from './member-grants.ts'
 import { initProgressFiles, progressFiles, progressUploads, readProgressFile, stageProgressFiles, type ProgressFile } from './progress-files.ts'
 import { interpretMemberMessage } from './member-message.ts'
 import { progressNoticeId, type ProgressDecision } from './progress-notice.ts'
@@ -14,14 +14,6 @@ import { Projects, ProjectError, type Project, type ProjectTask } from './projec
 import type { Runtime } from './runtime.ts'
 import type { Store } from './store.ts'
 
-const id = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/)
-const credential = z.strictObject({
-  agentId: z.uuid(), memberId: id, name: z.string().min(1).max(80), expiresAt: z.iso.datetime(),
-  activateBy: z.iso.datetime().optional(), digest: z.string().regex(/^[a-f0-9]{64}$/), projects: z.array(id).min(1).max(50),
-  scopes: z.array(z.enum(['tasks:read', 'progress:write', 'group:notify', 'messages:send', 'tasks:manage', 'tasks:assign'])),
-})
-const credentials = z.array(credential).max(1000)
-type Grant = z.output<typeof credential>
 const hash = (input: string) => createHash('sha256').update(input).digest()
 const report = z.strictObject({
   summary: z.string().trim().min(1).max(2000), blocker: z.string().trim().min(1).max(600).optional(),
@@ -69,21 +61,15 @@ export class MemberApiError extends Error {
 }
 
 function grants(path: string) {
-  const info = statSync(path)
-  if (!info.isFile() || info.mode & 0o077 || info.uid !== process.getuid?.() || info.size > 2_000_000)
-    throw new MemberApiError(503, 'credentials_unavailable')
-  const entries = credentials.safeParse(JSON.parse(readFileSync(path, 'utf8')))
-  if (!entries.success) throw new MemberApiError(503, 'credentials_unavailable')
-  return entries.data.filter(entry => !entry.activateBy)
+  try { return readGrants(path).filter(entry => !entry.activateBy) }
+  catch { throw new MemberApiError(503, 'credentials_unavailable') }
 }
 
 function authenticate(path: string, authorization: string) {
-  const token = /^Bearer ([a-zA-Z0-9_-]{43})$/.exec(authorization)?.[1]
+  const token = bearer(authorization)
   if (!token) throw new MemberApiError(401, 'invalid_token')
-  const digest = hash(token)
-  const matches = grants(path).filter(item => timingSafeEqual(digest, Buffer.from(item.digest, 'hex')))
-  const grant = matches[0]
-  if (!grant || matches.length !== 1 || Date.parse(grant.expiresAt) <= Date.now()) throw new MemberApiError(401, 'invalid_token')
+  const grant = matchingGrant(grants(path), token)
+  if (!grant) throw new MemberApiError(401, 'invalid_token')
   return grant
 }
 
