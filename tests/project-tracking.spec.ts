@@ -59,6 +59,7 @@ async function pilot(start: string, configure = true, proactiveMention: DingTalk
     const parsed = new URL(url)
     if (parsed.pathname.endsWith('/accessToken')) return Response.json({ accessToken: 'fixture-token', expireIn: 7200 })
     if (parsed.hostname === 'oapi.dingtalk.com' && parsed.pathname === '/robot/send') return Response.json({ errcode: 0 })
+    if (parsed.pathname === '/v1.0/im/v1.0/robot/interactiveCards/send') return Response.json({ processQueryKey: 'group-card-receipt' })
     if (parsed.pathname === '/v1.0/card/instances/createAndDeliver') return Response.json({ success: true, result: {
       outTrackId: JSON.parse(String(init?.body)).outTrackId,
       deliverResults: [{ spaceType: 'IM_GROUP', spaceId: group, success: true, carrierId: 'group-card-receipt' }],
@@ -91,8 +92,11 @@ async function pilot(start: string, configure = true, proactiveMention: DingTalk
   const send = () => http.mock.calls.flatMap(([url, init]) => {
     if (String(url).endsWith('/accessToken')) return []
     const payload = JSON.parse(String(init?.body))
-    const content = payload.text?.content ?? payload.markdown?.text ?? payload.cardData?.cardParamMap?.msgContent ?? JSON.parse(payload.msgParam).content
-    return typeof content === 'string' && content.includes('进展跟进\n\n') ? [{ content, mentions: payload.at?.atUserIds ?? payload.atUserIds, url: String(url) }] : []
+    const standard = payload.cardTemplateId === 'StandardCard'
+    const content = standard ? JSON.parse(payload.cardData).contents[0].text : payload.text?.content ?? payload.markdown?.text ?? payload.cardData?.cardParamMap?.msgContent ?? JSON.parse(payload.msgParam).content
+    return typeof content === 'string' && content.includes('进展跟进\n\n') ? [{ content, mentions: standard
+      ? JSON.parse(payload.sendOptions.atUserListJson ?? '[]').map((item: { userId: string }) => item.userId)
+      : payload.at?.atUserIds ?? payload.atUserIds, url: String(url) }] : []
   })
   const advance = async (time: string) => { await vi.advanceTimersByTimeAsync(clock(time).getTime() - Date.now()); await runtime.idle() }
   const detail = () => projects.detail(id)
@@ -141,7 +145,7 @@ it.each(['group-api', 'card'] as const)('follows up through Mock DingTalk (%s), 
   await say('ping', 'C 那边麻烦帮我问一声。')
   await runtime.idle()
   expect(events('tracking.ping.requested')).toHaveLength(1)
-  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.stringContaining(mode === 'card' ? '/robot/send?' : '/robot/groupMessages/send') }])
+  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.stringContaining(mode === 'card' ? '/robot/interactiveCards/send' : '/robot/groupMessages/send') }])
   const quote = send()[0]!.content
   expect(quote).toContain(task.id.slice(0, 8))
   await say('reply', ready, 'carol', group, quote)
@@ -155,7 +159,7 @@ it.each(['group-api', 'card'] as const)('follows up through Mock DingTalk (%s), 
   expect(history.body).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
     origin: { projectId: id, eventId: events('tracking.ping.requested')[0]!.id, taskId: task.id } })]) })
   expect(history.body).toMatchObject({ entries: expect.arrayContaining([expect.objectContaining({ delivery: expect.objectContaining({
-    status: 'sent', mentionStatus: 'requested', transport: mode === 'card' ? 'session-webhook' : 'application-group-api',
+    status: 'sent', mentionStatus: 'requested', transport: mode === 'card' ? 'standard-card' : 'application-group-api',
   }) })]) })
   await advance('16:00')
   expect(events('tracking.check.resolved').map(event => event.data)).toMatchObject([{ state: 'quiet' }, { state: 'queued' }])
@@ -419,15 +423,15 @@ it('sends one scheduled native group mention to the task owner with an expired s
   propose.mockResolvedValueOnce(suggest(task.id, owner('丙'), `task:${task.id}`))
   await advance('10:00')
   runtime.projectTracking.recover(); await runtime.idle()
-  const sent = http.mock.calls.filter(([url]) => String(url).endsWith('/card/instances/createAndDeliver'))
+  const sent = http.mock.calls.filter(([url]) => String(url).endsWith('/robot/interactiveCards/send'))
   expect(sent).toHaveLength(1)
   const body = JSON.parse(String(sent[0]![1]?.body))
-  expect(body).toMatchObject({ openSpaceId: `dtv1.card//IM_GROUP.${group}`, userIdType: 1, imGroupOpenDeliverModel: { robotCode: 'fixture-robot' } })
-  expect(body.imGroupOpenDeliverModel.atUserIds).toEqual({ carol: '丙' })
-  expect(body.cardData.cardParamMap.msgContent).toContain(question)
+  expect(body).toMatchObject({ openConversationId: group, cardTemplateId: 'StandardCard', robotCode: 'fixture-robot' })
+  expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'carol', nickName: '丙' }])
+  expect(JSON.parse(body.cardData).contents[0].text).toContain(question)
   const history = (await h.api('GET', `projects/${id}/history`)).body
   expect(history).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
-    transport: 'group-mention-card', mentionStatus: 'requested', origin: expect.objectContaining({ taskId: task.id }) })]) })
+    transport: 'standard-card', mentionStatus: 'requested', origin: expect.objectContaining({ taskId: task.id }) })]) })
   const { receiptId } = events('tracking.check.resolved')[0]!.data as { receiptId: string }
   expect(runtime.store.receipts.get(receiptId)?.providerReceiptId).toBe('group-card-receipt')
 })
@@ -730,7 +734,7 @@ it('limits a quoted closure to its exact task and leaves the human verification 
   const { runtime, projects, id, second, propose, say, receipts, advance, first, other, task } = await teamPilot()
   await advance('17:31')
   const notice = receipts().find(r => r.channel.address.dailyProgressSlot === 'evening')
-  expect(notice).toMatchObject({ transport: 'group-mention-card', mentionStatus: 'requested' })
+  expect(notice).toMatchObject({ transport: 'standard-card', mentionStatus: 'requested' })
   propose.mockResolvedValueOnce(tool('task.request_close', { taskId: task.id }))
     .mockResolvedValueOnce(tool('task.request_close', { taskId: first.id }))
     .mockResolvedValue({ ...done('已提交待验证。'), audience: { mode: 'participants', memberIds: [] } })

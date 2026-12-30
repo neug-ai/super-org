@@ -226,32 +226,55 @@ export class DingTalkDeliveryError extends Error {
 }
 
 const createAndDeliver = 'https://api.dingtalk.com/v1.0/card/instances/createAndDeliver'
-// Public AI card template from the DingTalk channel SDK. Project reply templates are independent.
-export const groupMentionTemplate = '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema'
+type GroupCardTarget = { conversationId: string; robotCode: string; recipients: { userId: string; name: string }[] }
 
-/** Send a completed card with the mention on the IM group delivery model. */
+/** Ordinary interactive cards have their own API and a JSON-encoded native mention list. */
+export async function sendStandardCard(http: typeof fetch, token: string, messageId: string,
+  target: GroupCardTarget, content: { title: string; text: string }) {
+  const users = target.recipients.map(({ userId, name }) => ({ userId, nickName: name }))
+  // Keep the body intact for quoted task references. The visible heading is independent of native @ delivery.
+  const title = users.length ? content.title + ' · 提醒 ' + users.map(user => user.nickName).join('、') : content.title
+  const response = await http('https://api.dingtalk.com/v1.0/im/v1.0/robot/interactiveCards/send', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': token },
+    body: JSON.stringify({ cardTemplateId: 'StandardCard', cardBizId: key('dingtalk-mention-notice', messageId),
+      openConversationId: target.conversationId, robotCode: target.robotCode, pullStrategy: false,
+      cardData: JSON.stringify({ config: { autoLayout: true, enableForward: false },
+        header: { title: { type: 'text', text: title } },
+        contents: [{ type: 'markdown', id: 'notice', text: content.text }] }),
+      sendOptions: { atAll: false, ...(users.length && { atUserListJson: JSON.stringify(users) }) },
+    }),
+  })
+  if (!response.ok) throw await cardError(response)
+  const payload = await response.json() as { processQueryKey?: unknown; code?: string; success?: boolean }
+  if (payload.code || payload.success === false || typeof payload.processQueryKey !== 'string' || !payload.processQueryKey.trim())
+    throw new Error('DingTalk returned no interactive card send receipt')
+  return payload.processQueryKey
+}
+
+async function cardError(response: Response) {
+  const error = await response.json().catch(() => null) as { code?: unknown } | null
+  const code = typeof error?.code === 'string' && /^[a-zA-Z][a-zA-Z0-9_.-]{0,79}$/.test(error.code) ? error.code : undefined
+  return new DingTalkDeliveryError(response.status, code)
+}
+
+/** An explicitly configured AI template is only used for interactive replies. */
 export async function sendGroupMentionCard(http: typeof fetch, token: string, messageId: string,
-  target: { conversationId: string; robotCode: string; recipients: { userId: string; name: string }[] },
-  content: { title: string; text: string }, replyTemplate?: string) {
-  const outTrackId = key(replyTemplate ? 'dingtalk-mention-reply' : 'dingtalk-mention-notice', messageId)
-  const cardParamMap = replyTemplate ? { flowStatus: '3', status: '完成', title: content.title, markdown: content.text,
-    replyHint: '---\n\n引用此卡片以回复消息。' } : { flowStatus: '3', msgContent: content.text, staticMsgContent: '',
-    sys_full_json_obj: JSON.stringify({ order: ['msgContent'] }), config: JSON.stringify({ autoLayout: true }) }
+  target: GroupCardTarget, content: { title: string; text: string }, replyTemplate: string) {
+  const outTrackId = key('dingtalk-mention-reply', messageId)
+  const cardParamMap = { flowStatus: '3', status: '完成', title: content.title, markdown: content.text,
+    replyHint: '---\n\n引用此卡片以回复消息。' }
   const response = await http(createAndDeliver, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
     headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': token },
-    body: JSON.stringify({ cardTemplateId: replyTemplate ?? groupMentionTemplate, outTrackId, userIdType: 1,
+    body: JSON.stringify({ cardTemplateId: replyTemplate, outTrackId, userIdType: 1,
       openSpaceId: `dtv1.card//IM_GROUP.${target.conversationId}`,
       imGroupOpenSpaceModel: { supportForward: false, lastMessageI18n: { zh_CN: content.title } },
       imGroupOpenDeliverModel: { robotCode: target.robotCode, atUserIds: Object.fromEntries(target.recipients.map(item => [item.userId, item.name])) },
       cardData: { cardParamMap },
     }),
   })
-  if (!response.ok) {
-    const error = await response.json().catch(() => null) as { code?: unknown } | null
-    const code = typeof error?.code === 'string' && /^[a-zA-Z][a-zA-Z0-9_.-]{0,79}$/.test(error.code) ? error.code : undefined
-    throw new DingTalkDeliveryError(response.status, code)
-  }
+  if (!response.ok) throw await cardError(response)
   const payload = await response.json() as { success?: boolean; result?: {
     outTrackId?: string; deliverResults?: { spaceType?: string; spaceId?: string; success?: boolean; carrierId?: string }[]
   } }

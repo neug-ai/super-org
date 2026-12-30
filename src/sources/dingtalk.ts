@@ -10,7 +10,7 @@ import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream'
 import { z } from 'zod'
 import { type ProjectConversationSource, type SourceDelivery, type SourceKind } from './kind.ts'
 import { maxInlineQuoteText, maxProjectAttachments, ProjectInlineQuote, ProjectQuotePreview, projectMessageReceived, type MessageAttachment, type ProjectMessage } from './project-message.ts'
-import { DingTalkCards, DingTalkDeliveryError, projectOwned, sendGroupMentionCard } from './dingtalk-cards.ts'
+import { DingTalkCards, DingTalkDeliveryError, projectOwned, sendGroupMentionCard, sendStandardCard } from './dingtalk-cards.ts'
 import { AttachmentReadError, maxAttachmentBytes, readAttachmentText, supportedAttachment } from '../app/attachment-text.ts'
 import type { LinkedDocumentReader } from '../app/project-attachments.ts'
 
@@ -179,7 +179,7 @@ const AtUser = z.object({ dingtalkId: optionalIdentity, staffId: z.string().min(
 const deliveries = family<SourceDelivery & { messageId: string; format: string; transport: string; messageType: string; at: string }, [string]>('dingtalk-last-delivery:')
 const mentionAttempts = family<SourceDelivery & { dispatching?: true }, [string]>('dingtalk-mention-attempt:')
 export type DingTalkProactiveMention = 'group-api' | 'card'
-type DingTalkTransport = 'session-webhook' | 'application-group-api' | 'ai-card' | 'group-mention-card'
+type DingTalkTransport = 'standard-card' | 'session-webhook' | 'application-group-api' | 'ai-card' | 'group-mention-card'
 const Message = z.object({ msgId: z.string().min(1), conversationId: z.string().min(1),
   conversationType: z.string(), isInAtList: z.boolean().optional(), senderStaffId: z.string().min(1),
   senderCorpId: z.string().min(1), senderNick: z.string().optional(), chatbotUserId: z.string().optional(), senderId: z.string().optional(),
@@ -675,8 +675,8 @@ export class DingTalk {
     } finally { await stream.cancel() }
   }
   private recordDelivery(message: OutboundMessage, transport: DingTalkTransport, format: 'text' | 'markdown', details: SourceDelivery = {}) {
-    const messageType = transport === 'group-mention-card' || transport === 'ai-card' ? 'card' : transport === 'session-webhook' ? format
-      : format === 'markdown' ? 'sampleMarkdown' : 'sampleText'
+    const messageType = transport === 'session-webhook' ? format : transport === 'application-group-api'
+      ? format === 'markdown' ? 'sampleMarkdown' : 'sampleText' : 'card'
     this.context.state.set(deliveries(message.channel.address.conversationId!), {
       ...details, messageId: message.id, format, transport, messageType, at: new Date().toISOString(),
     })
@@ -708,7 +708,8 @@ export class DingTalk {
     projectReply: boolean): Promise<SourceDelivery> {
     const { conversationId, mentionUserId: userId, mentionUserName: name, mentionPolicy, triggerId,
       projectRecipientId, explicitMentionMemberId } = message.channel.address
-    const recipients = message.mentions?.length ? message.mentions : userId ? [{ userId, name: name ?? '' }] : []
+    const targets = message.mentions?.length ? message.mentions : userId ? [{ userId, name: name ?? '' }] : []
+    const recipients = Array.from(new Map(targets.map(item => [item.userId, item])).values())
     const recipientIds = recipients.map(item => item.userId)
     const names = recipients.map(item => item.name).filter(Boolean).join('、') || name
     const allowText = mentionPolicy === 'prefer' || !projectRecipientId && !explicitMentionMemberId
@@ -723,19 +724,17 @@ export class DingTalk {
 
     const group = conversationId!
     const robotCode = route?.robotCode ?? this.credentials.clientId
-    const proactive = this.proactiveMention === 'group-api' ? 'application-group-api'
-      : (this.proactiveMention === 'card' || this.cards) && name ? 'group-mention-card' : undefined
-    // Stream delivers the session URL with the message. Use it before attempting a
-    // card: an ambiguous card response cannot safely fall back to another send.
-    const routes: { transport: DingTalkTransport; template?: string }[] = []
-    if (userId) {
-      if ((triggerId || proactive !== 'application-group-api') && activeSessionWebhook(route))
-        routes.push({ transport: 'session-webhook' })
-      if (projectReply && this.cardTemplateId && recipients.every(item => item.name))
-        routes.push({ transport: 'group-mention-card', template: this.cardTemplateId })
-      if (proactive) routes.push({ transport: proactive })
+    const standard = this.proactiveMention !== 'group-api'
+    // A cached webhook belongs to the conversation, not to the scheduled notice.
+    const routes: DingTalkTransport[] = []
+    if (recipients.length && recipients.every(item => item.userId.trim())) {
+      const named = recipients.every(item => item.name.trim())
+      if (triggerId && activeSessionWebhook(route)) routes.push('session-webhook')
+      if (projectReply && this.cardTemplateId && named) routes.push('group-mention-card')
+      if (!standard) routes.push('application-group-api')
+      else if (named) routes.push('standard-card')
     }
-    const reason = userId ? 'transportUnavailable' : 'accountUnavailable'
+    const reason = recipients.length ? 'transportUnavailable' : 'accountUnavailable'
     if (!routes.length && !allowText) return { mentionStatus: 'unavailable', mentionReason: reason, notDelivered: 'mentionUnavailable' }
 
     // Token errors happen before the message request and can still be retried safely.
@@ -744,42 +743,45 @@ export class DingTalk {
     if (raced) return raced
     const namedBody = names ? `请 ${names} 查看\n\n${body}` : body
     const transmit = async (transport: DingTalkTransport, text: string, mention: boolean, webhook?: URL,
-      mentionReason?: SourceDelivery['mentionReason'], replyTemplate?: string): Promise<SourceDelivery> => {
+      mentionReason?: SourceDelivery['mentionReason']): Promise<SourceDelivery> => {
       // Reserve a stable attempt before the HTTP call. A timeout or process interruption cannot prove it never arrived.
-      const markdown = transport === 'group-mention-card' || (!mention && message.format === 'markdown')
+      const markdown = transport === 'standard-card' || transport === 'group-mention-card' || (!mention && message.format === 'markdown')
       if (text.length > 4000) throw new Error('DingTalk result exceeds 4000 characters; provide a brief result and a link')
       this.context.state.set(attempt, { transport, dispatching: true })
-      const providerReceiptId = transport === 'group-mention-card'
-        ? await sendGroupMentionCard(this.http, token, message.id, { conversationId: group, robotCode, recipients }, { title, text }, replyTemplate)
-        : await this.sendIm(group, robotCode, token, webhook, { title, text, markdown }, mention ? recipientIds : undefined)
+      const target = { conversationId: group, robotCode, recipients: mention ? recipients : [] }
+      const providerReceiptId = transport === 'standard-card'
+        ? await sendStandardCard(this.http, token, message.id, target, { title, text })
+        : transport === 'group-mention-card'
+          ? await sendGroupMentionCard(this.http, token, message.id, target, { title, text }, this.cardTemplateId!)
+          : await this.sendIm(group, robotCode, token, webhook, { title, text, markdown }, mention ? recipientIds : undefined)
       const result: SourceDelivery = { transport, providerReceiptId, mentionStatus: mention ? 'requested' : 'text', mentionReason }
       this.context.state.set(attempt, result)
       this.recordDelivery(message, transport, markdown ? 'markdown' : 'text', result)
       return result
     }
-    const sendText = (why: SourceDelivery['mentionReason']) => transmit('application-group-api',
+    const sendText = (why: SourceDelivery['mentionReason']) => transmit(standard ? 'standard-card' : 'application-group-api',
       `${namedBody}\n\n本条为文字提醒，未发起原生 @。`, false, undefined, why)
-    const native = async (transport: DingTalkTransport, replyTemplate?: string) => {
+    const native = async (transport: DingTalkTransport) => {
       const webhook = transport === 'session-webhook' ? activeSessionWebhook(route) : undefined
       if (transport === 'session-webhook' && !webhook) throw new DingTalkDeliveryError(410)
-      return transmit(transport, webhook ? `${recipientIds.map(id => `@${id}`).join(' ')} ${body}` : transport === 'group-mention-card' ? body : namedBody,
-        true, webhook, undefined, replyTemplate)
+      return transmit(transport, webhook ? `${recipientIds.map(id => `@${id}`).join(' ')} ${body}` : transport === 'application-group-api' ? namedBody : body,
+        true, webhook)
     }
     try {
       if (!routes.length) return await sendText(reason)
-      for (const [index, { transport, template }] of routes.entries()) {
-        try { return await native(transport, template) }
+      for (const [index, transport] of routes.entries()) {
+        try { return await native(transport) }
         catch (error) {
           // Only a definite rejection allows us to try a different transport.
           // Rate limits go back to the ordered outbox, never around it.
           if (!(error instanceof DingTalkDeliveryError) || !error.rejected || error.status === 429) throw error
-          if (!allowText && index === routes.length - 1) throw error
+          if (transport === 'standard-card' || (!allowText && index === routes.length - 1)) throw error
         }
       }
       return await sendText('providerRejected')
     } catch (error) {
       const transport = this.context.state.get(attempt)?.transport
-      if (error instanceof DingTalkDeliveryError && transport === 'group-mention-card')
+      if (error instanceof DingTalkDeliveryError && (transport === 'group-mention-card' || transport === 'standard-card'))
         this.log(['dingtalk_group_mention_rejected', error.status, error.providerCode].filter(Boolean).join(':'))
       if (error instanceof DingTalkDeliveryError && error.status === 429) {
         this.context.state.set(attempt, undefined)
@@ -807,7 +809,7 @@ export class DingTalk {
     const title = message.title ?? '项目更新'
     if (body.length > 4000) throw new Error('DingTalk result exceeds 4000 characters; provide a brief result and a link')
     const address = message.channel.address
-    if (address.mentionUserId || address.projectRecipientId || address.explicitMentionMemberId) {
+    if (message.mentions?.length || address.mentionUserId || address.projectRecipientId || address.explicitMentionMemberId) {
       const trigger = address.triggerId ? this.context.triggers.get(address.triggerId) : undefined
       const projectReply = message.kind !== 'acknowledgement' && !message.ticketId && projectOwned(trigger)
         && trigger?.channel?.address.conversationId === conversation
@@ -817,7 +819,14 @@ export class DingTalk {
       return result
     }
     // Project lifecycle notices are sent to the group without threading them under an old request card.
-    if (this.cards && (message.kind !== 'notice' || address.triggerId || address.cardId || message.ticketId)) {
+    const proactive = message.kind === 'notice' && !address.triggerId && !address.cardId && !message.ticketId
+    if (proactive && this.proactiveMention !== 'group-api') {
+      const providerReceiptId = await sendStandardCard(this.http, await this.accessToken(), message.id,
+        { conversationId: conversation, robotCode: route?.robotCode ?? this.credentials.clientId, recipients: [] }, { title, text: body })
+      this.recordDelivery(message, 'standard-card', 'markdown', { providerReceiptId })
+      return { transport: 'standard-card', providerReceiptId }
+    }
+    if (this.cards && !proactive) {
       await this.cards.send(message)
       this.recordDelivery(message, 'ai-card', 'markdown')
       return
@@ -869,7 +878,7 @@ export function dingTalkKind(send: (message: OutboundMessage) => Promise<SourceD
     },
     channel: {
       formats: ['text', 'markdown'],
-      transports: ['session-webhook (text/markdown)', 'application-group-api (sampleText/sampleMarkdown)', 'group-mention-card (native group delivery)', 'ai-card (template replies)'],
+      transports: ['session-webhook (text/markdown)', 'application-group-api (sampleText/sampleMarkdown)', 'standard-card (proactive reminders)', 'group-mention-card (template replies)', 'ai-card (template replies)'],
       documentation: ['https://open.dingtalk.com/document/orgapp/types-of-messages-sent-by-robots', 'https://open.dingtalk.com/document/robots/custom-robot-access',
         'https://open.dingtalk.com/document/orgapp/robots-send-interactive-cards'],
       deliveryInfo: (host, channel) => channel.address.conversationId ? host.state.get(deliveries(channel.address.conversationId)) : undefined,
