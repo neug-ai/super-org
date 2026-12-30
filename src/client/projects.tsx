@@ -4,6 +4,7 @@ import { taskContext } from '../app/project-task-context.ts'
 import { currentReview } from '../app/project-deliveries.ts'
 import { isProjectAgent } from '../app/project-member.ts'
 import { newRequestId, usePoll, type Call } from './api.ts'
+import { TeamWorkspace } from './team-workspace.tsx'
 import { ProjectHistory } from './project-history.tsx'
 import { AgentStatus } from './agent-status.tsx'
 import { WorkspaceRecords } from './workspace-records.tsx'
@@ -75,8 +76,12 @@ function IssueField({ t, url }: Basic & { url?: string | null }) {
     <Input name="issueUrl" type="url" aria-describedby="dt-task-issue-help" defaultValue={url ?? ''} placeholder="https://github.com/owner/repo/issues/42" />
   </Field><p id="dt-task-issue-help" className="dt-hint">{t('project.issueOptionalHelp')}</p></div>
 }
-function ProjectFields({ t, project, directory }: Basic & { project?: Project; directory?: Member[] }) {
-  const people = directory?.filter(member => !isProjectAgent(member))
+function ProjectFields({ t, project, directory, teams = [] }: Basic & { project?: Project; directory?: Member[];
+  teams?: { id: string; name: string; memberIds: string[] }[] }) {
+  const [selectedTeam, setSelectedTeam] = useState<string>()
+  const teamId = selectedTeam ?? (teams.length === 1 ? teams[0]!.id : '')
+  const team = teams.find(item => item.id === teamId)
+  const people = directory?.filter(member => !isProjectAgent(member) && (!team || team.memberIds.includes(member.id)))
   const [tracking, setTracking] = useState(!!project?.tracking)
   return <>
     <fieldset className="dt-project-settings-group">
@@ -92,24 +97,31 @@ function ProjectFields({ t, project, directory }: Basic & { project?: Project; d
     </fieldset>
     <fieldset className="dt-project-settings-group">
       <legend>{t('project.members')}</legend>
+      {project?.teamId && <p className="dt-hint">{project.teamName} · {t('team.shared')}</p>}
+      {!!teams.length && <Field label={t('team.join')}><select name="teamId" value={teamId} className="dt-select"
+        onChange={e => setSelectedTeam(e.target.value)}>
+        <option value="">{t('team.none')}</option>
+        {teams.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select></Field>}
+      {team && <p className="dt-hint">{t('team.roster')}</p>}
       {project && <p className="dt-hint">{t('project.identifier')} <code>{project.id}</code></p>}
       {!!people?.length && <div className="dt-project-roster">{people.map(member => <label key={member.id}>
         <input type="checkbox" name="memberIds" value={member.id} />
         <span>{member.name}{people.some(m => m.id !== member.id && m.name === member.name) && ' · ' + member.id.slice(0, 8)}</span>
       </label>)}</div>}
       {people?.length === 0 && <p className="dt-hint">{t('project.directoryEmpty')}</p>}
-      <div className="dt-project-settings-option"><label className="dt-work-status">
+      {!team && <div className="dt-project-settings-option"><label className="dt-work-status">
         <input type="checkbox" name="agentSync" defaultChecked={project?.agentSync ?? false} />
         <span>{t('project.agentSync')}</span>
-      </label><p className="dt-hint">{t('project.agentSyncHelp')}</p></div>
+      </label><p className="dt-hint">{t('project.agentSyncHelp')}</p></div>}
     </fieldset>
     <fieldset className="dt-project-settings-group">
       <legend>{t('project.settings.integrations')}</legend>
       <Field label={t('project.repository')}><Input name="repository" defaultValue={project?.repository ?? ''} placeholder="owner/name" maxLength={200} /></Field>
-      <div className="dt-project-grid">
+      {!team && <div className="dt-project-grid">
         <Field label={t('project.dingTalkGroup')}><Input name="dingTalkGroup" defaultValue={project?.dingTalkGroup ?? ''} maxLength={300} /></Field>
         <Field label={t('project.feishuChatId')}><Input name="feishuChatId" defaultValue={project?.feishuChatId ?? ''} maxLength={300} /></Field>
-      </div>
+      </div>}
     </fieldset>
     <fieldset className="dt-project-settings-group">
       <legend>{t('project.settings.automation')}</legend>
@@ -117,7 +129,7 @@ function ProjectFields({ t, project, directory }: Basic & { project?: Project; d
         <input type="checkbox" name="autoAdvance" defaultChecked={project?.autoAdvance ?? false} />
         <span>{t('project.autoAdvance')}</span>
       </label><p className="dt-hint">{t('project.autoAdvanceHelp')}</p></div>
-      <div className="dt-project-settings-option"><label className="dt-work-status">
+      {!team && <><div className="dt-project-settings-option"><label className="dt-work-status">
         <input type="checkbox" name="tracking" checked={tracking} onChange={event => setTracking(event.target.checked)} />
         <span>{t('project.tracking.schedule')}</span>
       </label><p className="dt-hint">{t('project.tracking.scheduleHelp')}</p></div>
@@ -136,7 +148,7 @@ function ProjectFields({ t, project, directory }: Basic & { project?: Project; d
           defaultValue={project?.dailyProgress?.timeZone ?? project?.tracking?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone} /></Field>
         <Field label={t('project.dailyProgress.morning')}><Input type="time" name="dailyMorning" defaultValue={project?.dailyProgress?.morning} /></Field>
         <Field label={t('project.dailyProgress.evening')}><Input type="time" name="dailyEvening" defaultValue={project?.dailyProgress?.evening} /></Field>
-      </div>
+      </div></>}
     </fieldset>
   </>
 }
@@ -931,7 +943,7 @@ function ProjectWorkspace({ t, call, id, directory, openTicket, changed, directo
 export function ProjectsPage({ t, call, openTicket, openExecution }: Basic & { call: Call; openTicket?: (id: string) => void; openExecution?: () => void }) {
   const [selected, setSelected] = useState<string>()
   const [section, setSection] = useState<ProjectSection>('tasks')
-  const [area, setArea] = useState<'project' | 'directory' | 'agent' | 'records'>('project')
+  const [area, setArea] = useState<'project' | 'directory' | 'agent' | 'records' | 'team'>('project')
   const [creating, setCreating] = useState(false)
   const [member, setMember] = useState<Member | null>()
   const [memberToDelete, setMemberToDelete] = useState<Member>()
@@ -939,6 +951,8 @@ export function ProjectsPage({ t, call, openTicket, openExecution }: Basic & { c
   const directory = usePoll(() => call('GET members'), [call])
   const execution = usePoll(() => call('GET projects/execution'), [call])
   const reviewMemberId = execution.data?.reviewMemberId
+  const hasTeams = !!projects.data?.some(p => p.teamId) && !!execution.data?.taskCancellationAvailable
+  const teams = usePoll(() => hasTeams ? call('GET projects/teams') : Promise.resolve([]), [call, hasTeams])
   const issue = area === 'project' ? projects.error ?? directory.error : area === 'directory' ? directory.error : undefined
   const selection = projects.data?.find(project => project.id === selected)?.id
     ?? projects.data?.find(project => project.status === 'active')?.id ?? projects.data?.[0]?.id
@@ -946,6 +960,9 @@ export function ProjectsPage({ t, call, openTicket, openExecution }: Basic & { c
   return <div className="dt-projects">
     <aside className="dt-work-nav">
       {!reviewMemberId && <nav className="dt-work-global" aria-label={t('project.workspaceNavigation')}>
+        <button type="button" className="dt-work-section-link" aria-current={area === 'team' ? 'page' : undefined} onClick={() => setArea('team')}>
+          <Icon name="queue" size={15} />{t('team.heading')}
+        </button>
         <button type="button" className="dt-work-section-link" aria-current={area === 'agent' ? 'page' : undefined} onClick={() => setArea('agent')}>
           <Icon name="session" size={15} />{t('project.agentStatus')}
         </button>
@@ -979,7 +996,10 @@ export function ProjectsPage({ t, call, openTicket, openExecution }: Basic & { c
     </aside>
     <div className="dt-work-main">
       {issue && <p className="dt-error" role="alert">{issue.message}</p>}
-      {area === 'agent' ? <AgentStatus t={t} call={call} execution={execution.data} error={execution.error} openExecution={openExecution} />
+      {area === 'team' ? <TeamWorkspace t={t} call={call} projects={projects.data ?? []} directory={directory.data ?? []}
+        reload={projects.reload} canManage={!!execution.data?.taskCancellationAvailable}
+        open={id => { setSelected(id); setSection('tasks'); setArea('project') }} />
+        : area === 'agent' ? <AgentStatus t={t} call={call} execution={execution.data} error={execution.error} openExecution={openExecution} />
         : area === 'records' ? <WorkspaceRecords t={t} call={call} openTicket={openTicket} />
         : area === 'directory' ? <section className="dt-card dt-project-panel">
         <div className="dt-project-heading"><h2>{t('project.directory')}</h2>
@@ -1007,9 +1027,10 @@ export function ProjectsPage({ t, call, openTicket, openExecution }: Basic & { c
         </section> : !issue && <p className="dt-hint">{t('loading')}</p>}
     </div>
     {creating && <Editor t={t} title={t('project.create')} close={() => setCreating(false)} save={async data => {
-      const project = await call('POST projects', { body: { ...projectValue(data), memberIds: data.getAll('memberIds').map(String) } })
+      if (hasTeams && !teams.data?.length) throw teams.error ?? new Error(t('loading'))
+      const project = await call('POST projects', { body: { ...projectValue(data), ...(field(data, 'teamId') && { teamId: field(data, 'teamId') }), memberIds: data.getAll('memberIds').map(String) } })
       setSelected(project.id); setSection('tasks'); setArea('project'); await projects.reload()
-    }}><ProjectFields t={t} directory={directory.data} /></Editor>}
+    }}><ProjectFields t={t} directory={directory.data} teams={hasTeams ? teams.data : []} /></Editor>}
     {member !== undefined && <Editor t={t} title={t(member ? 'project.editMember' : 'project.newMember')} close={() => setMember(undefined)}
       save={async data => { const body = memberValue(data)
         if (member) await call('PUT members/:id', { id: member.id, body })

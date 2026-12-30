@@ -59,6 +59,7 @@ async function pilot(start: string, configure = true, proactiveMention: DingTalk
     const parsed = new URL(url)
     if (parsed.pathname.endsWith('/accessToken')) return Response.json({ accessToken: 'fixture-token', expireIn: 7200 })
     if (parsed.hostname === 'oapi.dingtalk.com' && parsed.pathname === '/robot/send') return Response.json({ errcode: 0 })
+    if (parsed.pathname === '/v1.0/im/v1.0/robot/interactiveCards/send') return Response.json({ processQueryKey: 'group-card-receipt' })
     if (parsed.pathname === '/v1.0/card/instances/createAndDeliver') return Response.json({ success: true, result: {
       outTrackId: JSON.parse(String(init?.body)).outTrackId,
       deliverResults: [{ spaceType: 'IM_GROUP', spaceId: group, success: true, carrierId: 'group-card-receipt' }],
@@ -91,8 +92,11 @@ async function pilot(start: string, configure = true, proactiveMention: DingTalk
   const send = () => http.mock.calls.flatMap(([url, init]) => {
     if (String(url).endsWith('/accessToken')) return []
     const payload = JSON.parse(String(init?.body))
-    const content = payload.text?.content ?? payload.markdown?.text ?? payload.cardData?.cardParamMap?.msgContent ?? JSON.parse(payload.msgParam).content
-    return typeof content === 'string' && content.includes('进展跟进\n\n') ? [{ content, mentions: payload.at?.atUserIds ?? payload.atUserIds, url: String(url) }] : []
+    const standard = payload.cardTemplateId === 'StandardCard'
+    const content = standard ? JSON.parse(payload.cardData).contents[0].text : payload.text?.content ?? payload.markdown?.text ?? payload.cardData?.cardParamMap?.msgContent ?? JSON.parse(payload.msgParam).content
+    return typeof content === 'string' && content.includes('进展跟进\n\n') ? [{ content, mentions: standard
+      ? JSON.parse(payload.sendOptions.atUserListJson ?? '[]').map((item: { userId: string }) => item.userId)
+      : payload.at?.atUserIds ?? payload.atUserIds, url: String(url) }] : []
   })
   const advance = async (time: string) => { await vi.advanceTimersByTimeAsync(clock(time).getTime() - Date.now()); await runtime.idle() }
   const detail = () => projects.detail(id)
@@ -419,15 +423,20 @@ it('sends one scheduled native group mention to the task owner with an expired s
   propose.mockResolvedValueOnce(suggest(task.id, owner('丙'), `task:${task.id}`))
   await advance('10:00')
   runtime.projectTracking.recover(); await runtime.idle()
-  const sent = http.mock.calls.filter(([url]) => String(url).endsWith('/card/instances/createAndDeliver'))
+  const sent = http.mock.calls.filter(([url]) => String(url).endsWith('/robot/interactiveCards/send'))
   expect(sent).toHaveLength(1)
   const body = JSON.parse(String(sent[0]![1]?.body))
-  expect(body).toMatchObject({ openSpaceId: `dtv1.card//IM_GROUP.${group}`, userIdType: 1, imGroupOpenDeliverModel: { robotCode: 'fixture-robot' } })
-  expect(body.imGroupOpenDeliverModel.atUserIds).toEqual({ carol: '丙' })
-  expect(body.cardData.cardParamMap.msgContent).toContain(question)
+  expect(body).toMatchObject({ openConversationId: group, cardTemplateId: 'StandardCard', robotCode: 'fixture-robot' })
+  expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'carol', nickName: '丙' }])
+  const card = JSON.parse(body.cardData)
+  expect(card.header.title.text).toBe('进展跟进')
+  expect(card.contents[0].text).toBe('**' + task.title + '**\n\n' + question)
+  expect(card.contents[1].type).toBe('divider')
+  expect(card.contents[2].text).toContain('丙')
+  expect(card.contents[2].text).toContain('〔任务 ' + task.id.slice(0, 8) + '〕')
   const history = (await h.api('GET', `projects/${id}/history`)).body
   expect(history).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
-    transport: 'group-mention-card', mentionStatus: 'requested', origin: expect.objectContaining({ taskId: task.id }) })]) })
+    transport: 'standard-card', mentionStatus: 'requested', origin: expect.objectContaining({ taskId: task.id }) })]) })
   const { receiptId } = events('tracking.check.resolved')[0]!.data as { receiptId: string }
   expect(runtime.store.receipts.get(receiptId)?.providerReceiptId).toBe('group-card-receipt')
 })
@@ -556,4 +565,202 @@ it('only reminds members who have yet to report the current workday, then summar
   expect(digests[0]).toContain('周五已完成触屏用例')
   expect(digests[0]).toContain('小屏设备还没借到')
   expect(digests[0]).not.toContain('周四已领取两台测试设备')
+})
+
+async function teamPilot() {
+  const fixture = await pilot('09:00', false, 'card')
+  const { h, change, projects, owner, id, detail } = fixture
+  const source = change({ kind: 'project', value: { name: 'Lab', dailyProgress: {
+    timeZone: 'Asia/Shanghai', morning: '10:30', evening: '17:30' } } })
+  const second = projects.create(ProjectInput.parse({ name: 'GPU-Lab' }))
+  const empty = projects.create(ProjectInput.parse({ name: 'Archive test' }))
+  const registration = { name: 'Research', sourceId: id, projects: [source, second, empty].map(({ id, revision }) => ({ id, revision })) }
+  const preview = await h.api('POST', 'projects/team', { ...registration, mode: 'preview' })
+  expect(preview).toMatchObject({ status: 200, body: { memberCount: 2, openTasks: 2 } })
+  expect(detail().teamId).toBeUndefined()
+  const result = await h.api('POST', 'projects/team', { ...registration, mode: 'apply' })
+  expect(result.status).toBe(200)
+  const { teamId } = detail()
+  expect(teamId).toBeTruthy()
+  expect(projects.detail(second.id)).toMatchObject({ teamId, memberIds: detail().memberIds, dingTalkGroup: group,
+    dailyProgress: detail().dailyProgress, participantIds: [] })
+  const add = (project: string, title: string) => projects.change(project, ProjectChange.parse({
+    revision: projects.detail(project).revision, change: { kind: 'task', value: { title, ownerId: owner('甲'), status: 'in-progress' } },
+  })).tasks.at(-1)!
+  const first = add(id, '显存验证')
+  const other = add(second.id, '吞吐测量')
+  const receipts = () => h.runtime.store.db.prepare('SELECT value FROM outbox ORDER BY rowid').all()
+    .map(row => JSON.parse(String(row.value)))
+  return { ...fixture, first, other, second, empty, teamId, receipts }
+}
+
+it('sends one team digest and one native mention per person, recording a numbered reply by task ID once', async () => {
+  const { runtime, projects, id, teamId, second, first, other, propose, say, advance, receipts, detail, owner } = await teamPilot()
+  await advance('10:31')
+  const digests = receipts().filter(r => r.channel.address.dailyProgressSlot === 'morning')
+  expect(digests).toHaveLength(1)
+  expect(digests[0].text).toContain('【Archive test】暂无开放任务')
+  expect(digests[0].text).toContain('【GPU-Lab】')
+  expect(digests[0].text).toContain('【Lab】')
+  await advance('17:31')
+  const reminders = receipts().filter(r => r.channel.address.dailyProgressSlot === 'evening')
+  expect(reminders).toHaveLength(1)
+  const notice = reminders[0]
+  expect(notice).toMatchObject({ status: 'sent', mentions: [{ memberId: owner('甲'), userId: 'alice' }] })
+  expect(notice.text).toContain('1. 【GPU-Lab】吞吐测量')
+  expect(notice.text).toContain('2. 【Lab】显存验证')
+  expect(notice.text).not.toContain('试玩版本')
+  expect(notice.text).not.toContain('实机试玩')
+  expect(notice.channel.address.teamId).toBe(teamId)
+  const report = '第二项还在等设备，第一项已跑完十组'
+  propose.mockResolvedValue({ intent: 'reports', memberId: '', evidence: '', answer: '', reports: [
+    { index: 2, quote: '第二项还在等设备', started: false }, { index: 1, quote: '第一项已跑完十组', started: true },
+  ] })
+  await say('other-person', report, 'carol', group, notice.text)
+  await runtime.idle()
+  expect(detail().tasks.find(t => t.id === first.id)?.progress).toBeUndefined()
+  await say('progress-batch', report, 'alice', group, notice.text)
+  await runtime.idle()
+  await say('progress-batch', report, 'alice', group, notice.text)
+  await runtime.idle()
+  expect(projects.detail(id).tasks.find(t => t.id === first.id)?.progress).toMatchObject([{ summary: '第二项还在等设备' }])
+  expect(projects.detail(second.id).tasks.find(t => t.id === other.id)?.progress).toMatchObject([{ summary: '第一项已跑完十组' }])
+  expect(receipts().filter(r => r.text.includes('已登记进展\n'))).toHaveLength(1)
+})
+
+it('rechecks each queued team item, hides private reports and does not ping one person twice', async () => {
+  const { runtime, projects, id, second, owner, first, other, receipts, advance, say } = await teamPilot()
+  await advance('17:31')
+  const daily = runtime.projectTracking.daily
+  const pending = receipts().find(r => r.channel.address.dailyProgressSlot === 'evening')
+  projects.recordProgress(id, first.id, { summary: '内部资料不发布' },
+    { actorId: owner('甲'), messageId: 'private', source: 'member-api', teamVisible: false })
+  expect(daily.refreshText(pending)).toContain('1. 【GPU-Lab】')
+  expect(daily.refreshText(pending)).not.toContain('显存验证')
+  await say('my-tasks', '我还有哪些任务？')
+  await runtime.idle()
+  const answer = receipts().at(-1).text
+  expect(answer).toContain('显存验证')
+  expect(answer).toContain('吞吐测量')
+  expect(answer).not.toContain('内部资料')
+  projects.recordProgress(second.id, other.id, { summary: '进展已更新' },
+    { actorId: null, messageId: 'board', source: 'request' }, owner('甲'))
+  expect(daily.obsolete(pending)).toBe(true)
+  runtime.projectTracking.recover()
+  await runtime.idle()
+  expect(receipts().filter(r => r.channel.address.dailyProgressSlot === 'evening')).toHaveLength(1)
+})
+
+it('selects a whole project name, keeps overlapping project names distinct and never auto-routes an ambiguous write', async () => {
+  const { runtime, projects, id, second, propose, say, receipts, owner } = await teamPilot()
+  propose.mockResolvedValue({ ...done('已查到。'), audience: { mode: 'silent', memberIds: [] } })
+  await say('targeted', 'GPU-Lab 最近进展如何？')
+  await runtime.idle()
+  expect(runtime.projectAgent!.runs(second.id).length).toBeGreaterThan(0)
+  expect(runtime.projectAgent!.runs(id)).toHaveLength(0)
+  await say('unclear', '在 Lab 和 GPU-Lab 增加测试任务')
+  await runtime.idle()
+  expect(receipts().at(-1).text).toContain('请说明对应的项目')
+  expect(projects.detail(second.id).participantIds).toContain(owner('甲'))
+})
+
+it('combines afternoon checks by member while keeping project evidence and refreshed questions separate', async () => {
+  const { runtime, projects, id, first, other, owner, change, advance, propose, receipts } = await teamPilot()
+  change({ kind: 'project', value: { name: 'Lab', tracking: { ...schedule, times: ['10:00', '14:00'] } } })
+  propose.mockImplementation(async prompt => {
+    const context = data(prompt)
+    const taskId = context.project.name === 'Lab' ? first.id : other.id
+    return context.candidates.some((c: { taskId: string }) => c.taskId === taskId)
+      ? suggest(taskId, owner('甲'), 'task:' + taskId) : { suggestions: [] }
+  })
+  const checks = () => receipts().filter(r => r.channel.address.teamCheckMember)
+  await advance('10:01')
+  expect(checks()).toHaveLength(0)
+  await advance('14:01')
+  expect(checks()).toHaveLength(1)
+  const receipt = checks()[0]!
+  expect(receipt).toMatchObject({ status: 'sent', mentions: [{ userId: 'alice' }] })
+  expect(receipt.text).toContain('【GPU-Lab】')
+  expect(receipt.text).toContain('【Lab】')
+  projects.recordProgress(id, first.id, { summary: '已测完' }, { actorId: owner('甲'), source: 'dingtalk', messageId: 'new' })
+  expect(runtime.projectTracking.refreshText(receipt)).toContain('【GPU-Lab】')
+  expect(runtime.projectTracking.refreshText(receipt)).not.toContain('【Lab】')
+})
+
+it('requires separate group creation authority, retains participants and rolls back settings without losing task IDs', async () => {
+  const { h, runtime, say, projects, teamId, id, second, other, receipts, owner, advance } = await teamPilot()
+  const create = '新建项目，叫推理性能验证，邀请丙参与'
+  await say('no-role', create)
+  await runtime.idle()
+  expect(receipts().at(-1).text).toContain('没有群建项权限')
+  expect(projects.teamProjects(teamId!)).toHaveLength(3)
+  expect((await h.api('PUT', 'projects/team/creator', { teamId, memberId: owner('甲'), enabled: true })).status).toBe(200)
+  await say('verified', create)
+  await runtime.idle()
+  await say('verified', create)
+  await runtime.idle()
+  const joined = projects.teamProjects(teamId!)
+  expect(joined).toHaveLength(4)
+  const fourth = joined.find(p => p.name === '推理性能验证')!
+  expect(fourth).toMatchObject({ participantIds: [owner('甲'), owner('丙')], dingTalkGroup: group })
+  await advance('10:31')
+  expect(receipts().filter(r => r.channel.address.dailyProgressSlot === 'morning')).toHaveLength(1)
+  const restore = () => h.api('POST', 'projects/team/restore', { teamId, projects: projects.teamProjects(teamId!).map(({ id, revision }) => ({ id, revision })) })
+  projects.recordProgress(second.id, other.id, { summary: '任务还在进行' }, { actorId: owner('甲'), source: 'dingtalk', messageId: 'while-shared' })
+  expect((await h.api('POST', 'projects/team/restore', { teamId, projects: joined.map(({ id, revision }) => ({ id, revision })) })).status).toBe(409)
+  expect((await restore()).body).toEqual({ restored: 4 })
+  expect(projects.team(teamId!)).toBeUndefined()
+  expect(projects.forDingTalkGroup(group)?.id).toBe(id)
+  expect(projects.detail(fourth.id)).toMatchObject({ dingTalkGroup: null, dailyProgress: null })
+  expect(projects.detail(second.id)).toMatchObject({ memberIds: [owner('甲')], dingTalkGroup: null, dailyProgress: null,
+    tasks: [{ id: other.id, progress: [{ summary: '任务还在进行' }] }] })
+  runtime.projectTracking.recover()
+  await runtime.idle()
+  expect(receipts().filter(r => r.channel.address.dailyProgressSlot === 'morning')).toHaveLength(1)
+})
+
+it('does not act on a stale or altered list, a conflicting title or a quote with incorrect numbers', async () => {
+  const { runtime, projects, id, second, propose, say, receipts, advance, first, other } = await teamPilot()
+  await advance('17:31')
+  const notice = receipts().find(r => r.channel.address.dailyProgressSlot === 'evening')
+  propose.mockResolvedValue({ intent: 'reports', memberId: '', evidence: '', answer: '', reports: [
+    { index: 2, quote: '第一项已跑完十组', started: true }, { index: 1, quote: '第二项还在等设备', started: false },
+  ] })
+  await say('untrusted-list', '第二项已经测完', 'alice', group, notice.text + '篡改')
+  await say('conflict', 'GPU-Lab 第二项已经测完', 'alice', group, notice.text)
+  await say('wrong-index', '第一项已跑完十组，第二项还在等设备', 'alice', group, notice.text)
+  await runtime.idle()
+  expect(receipts().filter(r => r.text.includes('请说明对应的项目'))).toHaveLength(3)
+  expect(projects.detail(id).tasks.find(t => t.id === first.id)?.progress).toBeUndefined()
+  expect(projects.detail(second.id).tasks.find(t => t.id === other.id)?.progress).toBeUndefined()
+})
+
+it('limits a quoted closure to its exact task and leaves the human verification pending', async () => {
+  const { runtime, projects, id, second, propose, say, receipts, advance, first, other, task } = await teamPilot()
+  await advance('17:31')
+  const notice = receipts().find(r => r.channel.address.dailyProgressSlot === 'evening')
+  expect(notice).toMatchObject({ transport: 'standard-card', mentionStatus: 'requested' })
+  propose.mockResolvedValueOnce(tool('task.request_close', { taskId: task.id }))
+    .mockResolvedValueOnce(tool('task.request_close', { taskId: first.id }))
+    .mockResolvedValue({ ...done('已提交待验证。'), audience: { mode: 'participants', memberIds: [] } })
+  await say('quoted-close', '关闭第二项', 'alice', group, notice.text)
+  await runtime.idle()
+  const tasks = projects.detail(id).tasks
+  expect(tasks.find(t => t.id === task.id)?.status).toBe('todo')
+  expect(tasks.find(t => t.id === first.id)).toMatchObject({ status: 'in-review', reviews: [{ status: 'pending' }] })
+  expect(projects.detail(second.id).tasks.find(t => t.id === other.id)?.status).toBe('in-progress')
+})
+
+it('keeps the rest of a team check available when one project assessment fails', async () => {
+  const { change, propose, other, owner, advance, receipts } = await teamPilot()
+  change({ kind: 'project', value: { name: 'Lab', tracking: { ...schedule, times: ['14:00'] } } })
+  propose.mockImplementation(async prompt => {
+    if (data(prompt).project.name === 'Lab') throw new Error('planner unavailable')
+    return suggest(other.id, owner('甲'), 'task:' + other.id)
+  })
+  await advance('14:01')
+  const checks = receipts().filter(r => r.channel.address.teamCheckMember)
+  expect(checks).toHaveLength(1)
+  expect(checks[0].text).toContain('【GPU-Lab】')
+  expect(checks[0].text).not.toContain('【Lab】')
 })

@@ -61,7 +61,7 @@ export const ProjectInput = z.strictObject({
 })
 export type ProjectInput = z.input<typeof ProjectInput>
 // Initial membership belongs to registration only. Later edits must use the checked member operations.
-export const ProjectRegistration = ProjectInput.extend({ memberIds: ids.optional() })
+export const ProjectRegistration = ProjectInput.extend({ memberIds: ids.optional(), teamId: id.optional() })
 export type ProjectRegistration = z.input<typeof ProjectRegistration>
 const Priority = z.enum(['do', 'schedule', 'delegate', 'eliminate'])
 export type ProjectPriority = z.infer<typeof Priority>
@@ -110,7 +110,7 @@ export const ProgressInput = z.strictObject({
   workStarted: z.boolean().optional().describe('Use true only for a report of actual work on the task or a result already produced.'),
 })
 export type ProgressInput = z.input<typeof ProgressInput>
-export interface ProgressOrigin { actorId: string | null; source: string; messageId: string; original?: string; files?: ProgressFile[] }
+export interface ProgressOrigin { actorId: string | null; source: string; messageId: string; original?: string; files?: ProgressFile[]; teamVisible?: boolean }
 export type TaskProgress = z.output<typeof ProgressInput> & ProgressOrigin & { id: string; author: string; at: string; reportedFor?: string }
 export function effectiveProgress(entries: readonly TaskProgress[] = []): TaskProgress[] {
   const corrected = new Set(entries.map(entry => entry.corrects))
@@ -132,7 +132,24 @@ export type ProjectMeetingReply = ProjectEvidence & { text: string }
 export type ProjectDecision = z.output<typeof DecisionInput> & {
   id: string; answeredAt: string | null; meetingSource?: ProjectEvidence; meetingReplies?: ProjectMeetingReply[]; initialMeeting?: true
 }
+export const TeamRegistration = z.strictObject({
+  name: title, sourceId: id, projects: z.array(z.strictObject({ id, revision: z.number().int().nonnegative() })).min(1).max(100),
+  mode: z.enum(['preview', 'apply']), groupCreatorIds: ids.optional(),
+})
+export type TeamRegistration = z.output<typeof TeamRegistration>
+export const TeamRestore = z.strictObject({ teamId: id, projects: z.array(TeamRegistration.shape.projects.element).min(1) })
+export type TeamRestore = z.output<typeof TeamRestore>
+type SharedSettings = Pick<z.output<typeof ProjectInput>, 'dingTalkGroup' | 'dailyProgress' | 'tracking' | 'agentSync'>
+export interface ProjectTeam extends SharedSettings {
+  id: string; name: string; memberIds: string[]; sourceId: string
+  groupCreatorIds: string[]
+  initial: Record<string, SharedSettings>
+}
+export type TeamPreview = { name: string; teamId?: string; memberCount: number; projectNames: string[]; openTasks: number; reminders?: string[] }
+const shared = (p: SharedSettings) => ({ dingTalkGroup: p.dingTalkGroup ?? null, dailyProgress: p.dailyProgress ?? null,
+  tracking: p.tracking ?? null, agentSync: p.agentSync ?? false })
 export type Project = z.output<typeof ProjectInput> & {
+  teamId?: string; teamName?: string; participantIds?: string[]
   id: string; revision: number; createdAt: string; updatedAt: string; memberIds: string[]
   repositoryLinkedAt?: string
   /** Historical reference retained for projects created before Issues moved to tasks. */
@@ -225,8 +242,120 @@ export class Projects {
       ? [{ repository: project.repository, since: project.repositoryLinkedAt ?? project.createdAt }] : [])
   }
 
+  team(id: string) { return this.store.get(KV.projects.team(id)) }
+
+  teamProjects(id: string) {
+    return this.records(KV.projects.project).filter(p => p.teamId === id && p.status !== 'archived').sort(byName)
+  }
+
+  teamForGroup(group: string) {
+    return this.records(KV.projects.team).find(team => team.dingTalkGroup === group)
+  }
+
+  /** A local operator explicitly chooses the projects that will share a roster and group. */
+  registerTeam(input: TeamRegistration): TeamPreview {
+    return this.store.atomic(() => {
+      const projects = input.projects.map(row => this.atRevision(row.id, row.revision))
+      const source = projects.find(p => p.id === input.sourceId)
+      if (!source?.dingTalkGroup || source.status !== 'active') throw new ProjectError(400, '请选择已绑定钉钉群的活跃项目作为团队设置来源。')
+      const normalize = (name: string) => name.normalize('NFKC').toLowerCase().trim()
+      if (projects.some(p => p.teamId || p.status === 'archived' || p.dingTalkGroup && p.id !== source.id ||
+        p.feishuChatId || Object.keys(p.conversationBindings ?? {}).length))
+        throw new ProjectError(409, '所选项目已归档、已加入团队或绑定了其他群。')
+      if (new Set(projects.map(p => normalize(p.name))).size !== projects.length)
+        throw new ProjectError(409, '请勿重复选择项目，团队内的项目名称须唯一。')
+      const memberIds = source.memberIds.filter(id => !isProjectAgent(this.store.get(KV.projects.member(id))))
+      if (!memberIds.length || projects.some(p => p.memberIds.some(id =>
+        !memberIds.includes(id) && !isProjectAgent(this.store.get(KV.projects.member(id))))))
+        throw new ProjectError(409, '请先在来源项目中核对完整团队名册。')
+      const groupCreatorIds = [...new Set(input.groupCreatorIds)]
+      if (groupCreatorIds.some(id => !memberIds.includes(id))) throw new ProjectError(400, '群建项权限只能授予团队成员。')
+      const preview: TeamPreview = { name: input.name, memberCount: memberIds.length, projectNames: projects.map(p => p.name),
+        openTasks: projects.reduce((n, p) => n + p.tasks.filter(active).length, 0) }
+      if (input.mode === 'preview') return preview
+      const team: ProjectTeam = { ...shared(source), id: randomUUID(), sourceId: source.id, name: input.name, memberIds,
+        agentSync: true, groupCreatorIds, initial: Object.fromEntries(projects.map(p => [p.id, shared(p)])) }
+      this.store.set(KV.projects.team(team.id), team)
+      for (const project of projects) {
+        project.participantIds = project.memberIds.filter(id => memberIds.includes(id))
+        this.projectTeam(project, team)
+        this.save(project)
+      }
+      return { ...preview, teamId: team.id }
+    })
+  }
+
+  setGroupCreator(teamId: string, memberId: string, enabled: boolean) {
+    return this.store.atomic(() => {
+      const team = this.team(teamId)
+      if (!team || !team.memberIds.includes(memberId)) throw new ProjectError(404, '请先核对团队成员。')
+      const permissions = new Set(team.groupCreatorIds)
+      if (enabled) permissions.add(memberId)
+      else permissions.delete(memberId)
+      team.groupCreatorIds = [...permissions]
+      this.store.set(KV.projects.team(teamId), team)
+      return { enabled }
+    })
+  }
+
+  /** Undo the shared configuration without reverting any work recorded while the team was active. */
+  restoreTeam(input: TeamRestore) {
+    return this.store.atomic(() => {
+      const team = this.team(input.teamId)
+      if (!team) throw new ProjectError(404, '团队不存在。')
+      const projects = this.records(KV.projects.project).filter(p => p.teamId === team.id)
+      const revisions = new Map(input.projects.map(p => [p.id, p.revision]))
+      if (projects.length !== revisions.size || projects.some(p => revisions.get(p.id) !== p.revision))
+        throw new ProjectError(409, '团队项目发生变化，请刷新后重新确认。')
+      for (const p of projects) {
+        const settings = team.initial[p.id] ?? shared({})
+        this.checkDingTalkGroup(settings.dingTalkGroup, p.id, team.id)
+        Object.assign(p, settings)
+        if (p.id !== team.sourceId) p.memberIds = p.memberIds.filter(id => p.participantIds?.includes(id) ||
+          isProjectAgent(this.store.get(KV.projects.member(id))))
+        delete p.teamId
+        delete p.teamName
+        delete p.participantIds
+        this.save(p)
+      }
+      this.store.delete(KV.projects.team(team.id))
+      return { restored: projects.length }
+    })
+  }
+
+  /** Keep checked projections for existing tools. Membership changes happen in one transaction. */
+  private projectTeam(project: Project, team: ProjectTeam) {
+    Object.assign(project, shared(team), { teamId: team.id, teamName: team.name })
+    const agents = project.memberIds.filter(id => isProjectAgent(this.store.get(KV.projects.member(id))))
+    project.memberIds = [...team.memberIds, ...agents]
+    project.participantIds = (project.participantIds ?? []).filter(id => team.memberIds.includes(id))
+  }
+
+  private updateTeam(project: Project, old: Project) {
+    if (!project.teamId) return
+    const team = this.team(project.teamId)!
+    if (project.feishuChatId || Object.keys(project.conversationBindings ?? {}).length || !project.dingTalkGroup)
+      throw new ProjectError(409, '团队项目须保留团队群绑定。')
+    const members = project.memberIds.filter(id => !isProjectAgent(this.store.get(KV.projects.member(id))))
+    if (JSON.stringify(shared(project)) === JSON.stringify(shared(old)) &&
+      JSON.stringify(members) === JSON.stringify(team.memberIds)) return
+    const removed = team.memberIds.filter(id => !members.includes(id))
+    if (!members.length) throw new ProjectError(409, '请至少保留一名团队成员。')
+    const peers = this.records(KV.projects.project).filter(p => p.teamId === team.id && p.id !== project.id)
+    if (peers.some(p => p.status !== 'archived' && p.tasks.some(t => t.ownerId && removed.includes(t.ownerId) && active(t))))
+      throw new ProjectError(409, '请先移交该成员在团队其他项目中的未完成任务。')
+    team.groupCreatorIds = team.groupCreatorIds.filter(id => members.includes(id))
+    Object.assign(team, shared(project), { memberIds: members })
+    this.store.set(KV.projects.team(team.id), team)
+    this.projectTeam(project, team)
+    for (const peer of peers) {
+      this.projectTeam(peer, team)
+      this.save(peer)
+    }
+  }
+
   forDingTalkGroup(group: string): { id: string; repository: string | null } | undefined {
-    const project = this.records(KV.projects.project).find(project => project.dingTalkGroup === group && project.status !== 'archived')
+    const project = this.records(KV.projects.project).find(project => !project.teamId && project.dingTalkGroup === group && project.status !== 'archived')
     return project && { id: project.id, repository: project.repository ?? null }
   }
 
@@ -239,8 +368,8 @@ export class Projects {
       throw new ProjectError(409, 'This Feishu chat is already linked to another project')
   }
 
-  private checkDingTalkGroup(group?: string | null, projectId?: string): void {
-    if (group && this.records(KV.projects.project).some(project => project.id !== projectId && project.dingTalkGroup === group))
+  private checkDingTalkGroup(group?: string | null, projectId?: string, teamId?: string): void {
+    if (group && this.records(KV.projects.project).some(project => project.id !== projectId && (!teamId || project.teamId !== teamId) && project.dingTalkGroup === group))
       throw new ProjectError(409, 'This DingTalk group is already linked to another project')
   }
 
@@ -287,6 +416,7 @@ export class Projects {
       const project = this.require(projectId)
       const { member } = this.registerAccountSender(provider, scope, accountId, name)
       if (project.memberIds.includes(member.id)) return { projectName: project.name, added: false }
+      if (project.teamId) throw new ProjectError(403, '请联系管理员加入团队名册。')
       project.memberIds.push(member.id)
       this.save(project)
       return { projectName: project.name, added: true }
@@ -341,7 +471,8 @@ export class Projects {
     this.store.atomic(() => {
       const member = KV.projects.member(memberId)
       if (!this.store.get(member)) throw new ProjectError(404, 'Member not found')
-      for (const project of this.records(KV.projects.project)) {
+      for (const snapshot of this.records(KV.projects.project)) {
+        const project = this.require(snapshot.id)
         if (project.memberIds.includes(memberId)) this.change(project.id,
           { revision: project.revision, change: { kind: 'remove-member', memberId } })
       }
@@ -351,7 +482,13 @@ export class Projects {
 
   create(value: z.output<typeof ProjectRegistration>): ProjectDetail {
     return this.store.atomic(() => {
-      this.checkDingTalkGroup(value.dingTalkGroup)
+      const team = value.teamId && this.team(value.teamId)
+      if (value.teamId && !team) throw new ProjectError(404, 'Team not found')
+      if (team && (value.feishuChatId || value.dingTalkGroup && value.dingTalkGroup !== team.dingTalkGroup ||
+        Object.keys(value.conversationBindings ?? {}).length)) throw new ProjectError(409, '新项目使用团队群绑定。')
+      if (team && this.teamProjects(team.id).some(p => p.name.normalize('NFKC').toLowerCase() === value.name.normalize('NFKC').toLowerCase()))
+        throw new ProjectError(409, '团队中已存在同名项目。')
+      this.checkDingTalkGroup(value.dingTalkGroup, undefined, value.teamId)
       this.checkFeishuChat(value.feishuChatId)
       this.checkConversationBindings(value.conversationBindings)
       const at = isoNow()
@@ -360,9 +497,14 @@ export class Projects {
         const member = this.store.get(KV.projects.member(memberId))
         if (!member || isProjectAgent(member)) throw new ProjectError(400, 'Select existing team members')
       }
-      const project = { ...value, repository: value.repository ?? null, ...(value.repository && { repositoryLinkedAt: at }),
+      const project: Project = { ...value, repository: value.repository ?? null, ...(value.repository && { repositoryLinkedAt: at }),
         issueUrl: null, id: randomUUID(), revision: 0, createdAt: at, updatedAt: at,
         memberIds, tasks: [], milestones: [], decisions: [] }
+      if (team) {
+        if (memberIds.some(id => !team.memberIds.includes(id))) throw new ProjectError(400, '请选择团队成员。')
+        project.participantIds = memberIds
+        this.projectTeam(project, team)
+      }
       this.store.set(KV.projects.project(project.id), project)
       return this.detail(project.id)
     })
@@ -416,6 +558,11 @@ export class Projects {
   private save(project: Project): ProjectDetail {
     const at = isoNow()
     this.applyReportedStarts(project, at)
+    if (project.teamId && project.participantIds) {
+      for (const task of project.tasks) if (task.ownerId && project.memberIds.includes(task.ownerId) &&
+        !project.participantIds.includes(task.ownerId) && !isProjectAgent(this.store.get(KV.projects.member(task.ownerId))))
+        project.participantIds.push(task.ownerId)
+    }
     project.revision++
     project.updatedAt = at
     this.store.set(KV.projects.project(project.id), project)
@@ -679,11 +826,15 @@ export class Projects {
   change(projectId: string, request: z.output<typeof ProjectChange>): ProjectDetail {
     return this.store.atomic(() => {
       const project = this.atRevision(projectId, request.revision)
+      const before = { ...project }
       const { change } = request
       const at = isoNow()
       switch (change.kind) {
         case 'project':
-          this.checkDingTalkGroup(change.value.dingTalkGroup, project.id)
+          this.checkDingTalkGroup(change.value.dingTalkGroup, project.id, project.teamId)
+          if (project.teamId && this.teamProjects(project.teamId).some(p => p.id !== project.id &&
+            p.name.normalize('NFKC').toLowerCase() === change.value.name.normalize('NFKC').toLowerCase()))
+            throw new ProjectError(409, '团队中已存在同名项目。')
           this.checkFeishuChat(change.value.feishuChatId, project.id)
           this.checkConversationBindings(change.value.conversationBindings, project.id)
           if (change.value.repository !== undefined && change.value.repository !== project.repository)
@@ -802,6 +953,7 @@ export class Projects {
           break
         }
       }
+      this.updateTeam(project, before)
       return this.save(project)
     })
   }

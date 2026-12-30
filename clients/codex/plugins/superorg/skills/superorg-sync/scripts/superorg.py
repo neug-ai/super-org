@@ -692,6 +692,7 @@ def main():
     group.add_argument("--project")
     group.add_argument("--workspace", default=".")
     commands.add_parser("projects")
+    commands.add_parser("overview")
     commands.add_parser("create-project").add_argument("--team", help="Existing project name or ID for member selection")
     bind = commands.add_parser("bind")
     bind.add_argument("--project", required=True)
@@ -751,6 +752,8 @@ def main():
         return bind_project(client, args.workspace, args.project, args.check_inbox)
     if action == "create-project":
         return create_project(client, json.load(sys.stdin), args.team)
+    if action == "overview":
+        return client.call("overview")
     if action == "projects":
         return {"projects": project_list(client)}
     if action == "sync":

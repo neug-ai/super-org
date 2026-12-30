@@ -38,10 +38,19 @@ export function memberProjectAccess(store: Store, device: Grant) {
   }
   for (const id of device.projects) include(id)
   // Only a directly authorized team may sponsor access. Never follow a chain of invitations.
-  const teams = new Map(projects)
+  const teams = new Map([...projects].filter(([id, p]) => !p.teamId ||
+    store.get(KV.projects.team(p.teamId))?.sourceId === id))
   const managed = device.scopes.includes('tasks:manage') && device.scopes.includes('tasks:read')
   const create = managed && device.scopes.includes('projects:create')
   if (create || managed && device.scopes.includes('projects:join')) {
+    // A grant to the team's roster project, plus the join/create role, follows shared projects.
+    // A device scoped to an individual child project cannot expand its grant sideways.
+    const shared = new Set([...teams.values()].filter(p => p.teamId &&
+      store.get(KV.projects.team(p.teamId))?.sourceId === p.id).map(p => p.teamId!))
+    if (shared.size) for (const key of store.keys(KV.projects.project)) {
+      const candidate = store.get(key)!
+      if (candidate.teamId && shared.has(candidate.teamId)) include(candidate.id)
+    }
     const rows = store.db.prepare('SELECT project, team FROM member_project_invitation WHERE member=?').all(device.memberId)
     for (const row of rows) if (teams.has(String(row.team))) include(String(row.project))
   }
@@ -70,11 +79,12 @@ export function registerMemberProject(store: Store, projects: Projects, access: 
     ids.add(id)
   }
   if (ids.size > 100) return { error: 'too_many_members', status: 400 }
-  if ([...access.projects.values()].some(p => normalized(p.name) === normalized(body.name)))
+  if ([...access.projects.values(), ...(team.teamId ? projects.teamProjects(team.teamId) : [])]
+    .some(p => normalized(p.name) === normalized(body.name)))
     return { error: 'project_name_conflict', status: 409 }
   const project = projects.create(ProjectRegistration.parse({
     name: body.name, description: body.description, objective: body.objective,
-    agentSync: true, autoAdvance: false, memberIds: [...ids],
+    agentSync: true, autoAdvance: false, memberIds: [...ids], ...(team.teamId && { teamId: team.teamId }),
   }))
   const insert = store.db.prepare('INSERT INTO member_project_invitation(member, project, team) VALUES (?,?,?)')
   for (const id of ids) insert.run(id, project.id, team.id)

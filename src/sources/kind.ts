@@ -54,7 +54,7 @@ export interface SourceDelivery {
   providerReceiptId?: string
   mentionStatus?: 'requested' | 'text' | 'unavailable' | 'unknown'
   mentionReason?: 'accountUnavailable' | 'transportUnavailable' | 'providerRejected'
-  notDelivered?: 'mentionUnavailable' | 'deliveryUnknown'
+  notDelivered?: 'mentionUnavailable' | 'deliveryUnknown' | 'deliveryRejected'
 }
 export interface SourceChannel<C> {
   formats?: readonly ('text' | 'markdown')[]

@@ -7,6 +7,7 @@ import { interpretMemberMessage } from './member-message.ts'
 import { progressNoticeId, type ProgressDecision } from './progress-notice.ts'
 import { canSync, initMemberSync, readInbox, shareProgress, shareSuggestion } from './member-sync.ts'
 import { initMemberProjects, memberProjectAccess, newMemberProject, registerMemberProject } from './member-projects.ts'
+import { teamSnapshot } from './team-progress.ts'
 import { routeMemberMessage } from './member-routing.ts'
 import { initMemberTurns, rememberTurn, replyProject, planMemberTurn } from './member-turn.ts'
 import { Later, type EffectPayloads } from './effects.ts'
@@ -30,6 +31,7 @@ const message = z.strictObject({
 const requestKey = z.string().regex(/^[a-zA-Z0-9._:-]{1,128}$/)
 const command = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('me') }),
+  z.strictObject({ action: z.literal('overview') }),
   z.strictObject({ action: z.literal('projects') }),
   z.strictObject({ action: z.literal('createProject'), requestKey, body: newMemberProject }),
   z.strictObject({ action: z.literal('myTasks') }),
@@ -85,7 +87,7 @@ function routeScope(projects: Map<string, Project>, memberId: string) {
 
 // Pin the eligible audience at submission so enabling sync or adding people cannot widen a queued turn.
 function syncScope(project: Project) {
-  return hash(JSON.stringify([project.id, project.memberIds])).toString('hex')
+  return hash(JSON.stringify([project.id, project.teamId, project.memberIds])).toString('hex')
 }
 
 function visibleTask(task: ProjectTask) {
@@ -158,11 +160,20 @@ export class MemberApi {
       return store.atomic(() => this.submit(access, request))
     }
     const list = [...projects.values()].map(p => ({ id: p.id, name: p.name, status: p.status,
+      ...(p.teamId && { teamId: p.teamId, teamName: p.teamName }),
       ...(access.create && access.teams.has(p.id) && { canCreateProjects: true }),
       ...(canSync(grant, p) && { agentSync: true }) }))
     if (request.action === 'me') return { memberId: member.id, memberName: member.name, agentId: grant.agentId,
       agentName: grant.name, expiresAt: grant.expiresAt, scopes: grant.scopes, projects: list }
     if (request.action === 'projects') return { projects: list }
+    if (request.action === 'overview') {
+      if (!grant.scopes.includes('tasks:read') || !grant.scopes.includes('tasks:manage')) throw new MemberApiError(403, 'scope_required')
+      const visible = [...projects.values()].filter(p => p.teamId && p.status === 'active' && canSync(grant, p))
+      const names = new Map(this.projects.members().map(m => [m.id, m.name]))
+      return { teams: [...new Set(visible.map(p => p.teamId!))].map(id => ({
+        id, name: this.projects.team(id)?.name, projects: teamSnapshot(visible.filter(p => p.teamId === id), undefined, names),
+      })) }
+    }
     if (request.action === 'myTasks') {
       if (!grant.scopes.includes('tasks:read')) throw new MemberApiError(403, 'scope_required')
       return { projects: [...projects.values()].map(p => ({ projectId: p.id, projectName: p.name, projectRevision: p.revision,
@@ -286,15 +297,17 @@ export class MemberApi {
       throw new MemberApiError(409, 'not_open')
     const files = progressFiles(store, operationId)
     const attachments = files.length ? { files } : {}
+    const skip = notify === 'private' ? 'private' : !grant.scopes.includes('group:notify') ? 'no_scope' : undefined
+    const reviewForTeam = !!project.teamId && !skip
     const entry = this.projects.recordProgress(project.id, task.id, facts, {
       actorId: grant.memberId, source: 'member-api', messageId: operationId, ...attachments,
+      ...(skip || reviewForTeam ? { teamVisible: false } : {}),
     })
     const updated = store.get(KV.projects.project(project.id))!
     const current = updated.tasks.find(item => item.id === task.id)!
-    const skip = notify === 'private' ? 'private' : !grant.scopes.includes('group:notify') ? 'no_scope' : undefined
     const channel = skip ? undefined : projectChannels.forNotice(updated, undefined, 'dingtalk')
     const notificationId = channel ? progressNoticeId(operationId) : undefined
-    const recipients = allowSync && notify !== 'private' ? shareProgress(store, grant, updated, current, entry) : 0
+    const recipients = !reviewForTeam && allowSync && notify !== 'private' ? shareProgress(store, grant, updated, current, entry) : 0
     const result: Operation = { operationId, projectId: project.id,
       ...(recipients && { reply: '进展已保存，已写入 ' + recipients + ' 位项目成员的收件箱。' }), notificationId, skip, unavailable: !skip && !channel,
       business: { state: 'applied', tool: 'progress.record', taskId: task.id, progressId: entry.id, previousStatus: task.status,
@@ -305,7 +318,8 @@ export class MemberApi {
     if (channel && notificationId) {
       communication.notify({ id: notificationId, kind: 'notice', channel, format: 'text', text: '',
         origin: { projectId: project.id, taskId: task.id } },
-      { progressId: entry.id, started: task.status === 'todo' && current.status === 'in-progress' })
+      { progressId: entry.id, started: task.status === 'todo' && current.status === 'in-progress',
+        ...(updated.teamId && { team: { id: updated.teamId, memberIds: updated.memberIds, sync: allowSync && canSync(grant, updated) } }) })
     }
     return this.result(JSON.stringify(result), new Map([[project.id, project]]))
   }

@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi, type Mock } from 'vitest'
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream'
+import { dingTalkNotice } from '../src/sources/dingtalk-notice.ts'
 import { DingTalk, dingTalkKind, dingTalkRoute, dingTalkTrigger } from '../src/sources/dingtalk.ts'
 import { acknowledgeCard, DingTalkCards, pendingCardReplies, receiptId, remindCardReply, replyToCard, resolveCardReply } from '../src/sources/dingtalk-cards.ts'
 import type { SourceContext } from '../src/sources/host.ts'
@@ -69,8 +70,9 @@ it('marks a bounded copy of a long quote and leaves unknown authorship unspecifi
     repliedMsg: { msgType: 'text', content: { text: '字'.repeat(9000) } } } }, context)
   expect(parsed?.trigger.meta.inlineQuote).toEqual({ text: '字'.repeat(8000), truncated: true })
 })
+const standardApi = 'https://api.dingtalk.com/v1.0/im/v1.0/robot/interactiveCards/send'
 it('delivers an unthreaded project notice to the group when cards are enabled', async () => {
-  const request = vi.fn(async (url: string) => new Response(JSON.stringify(
+  const request = vi.fn(async (url: string, _init?: RequestInit) => new Response(JSON.stringify(
     url.endsWith('/accessToken') ? { accessToken: 'token' } : { processQueryKey: 'sent' },
   )))
   const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'template.schema')
@@ -79,8 +81,11 @@ it('delivers an unthreaded project notice to the group when cards are enabled', 
   })
   expect(request.mock.calls.map(([url]) => url)).toEqual([
     'https://api.dingtalk.com/v1.0/oauth2/accessToken',
-    'https://api.dingtalk.com/v1.0/robot/groupMessages/send',
+    standardApi,
   ])
+  const body = JSON.parse(String(request.mock.calls[1]![1]?.body))
+  expect(body.sendOptions).toEqual({ atAll: false })
+  expect(body.cardTemplateId).toBe('StandardCard')
 })
 const mentionNotice = (address: Record<string, string> = {}): OutboundMessage => ({
   id: 'reminder', kind: 'notice', text: '请更新任务进度',
@@ -126,20 +131,89 @@ it('uses native text for an immediate reply, including when the reply was format
     at: { atUserIds: ['reviewer'], isAtAll: false } })
 })
 
-it('uses a valid group session for a proactive mention in card mode', async () => {
+it.each(['success', 'expired', 'invalid', 'ambiguous', 'timeout', 'limited'])(
+  'prefers one native text @ for a proactive card-mode reminder and handles %s safely', async scenario => {
+    const route = dingTalkTrigger(raw, context)!.route
+    context.state.set(dingTalkRoute('group'), { ...route, expires: Date.now() + 60_000 })
+    const request = vi.fn(async (url: string | URL, _init?: RequestInit) => {
+      if (String(url).endsWith('/accessToken')) return Response.json(token)
+      if (String(url) === standardApi) return Response.json({ processQueryKey: 'fallback' })
+      if (scenario === 'timeout') throw new Error('timeout')
+      if (scenario === 'expired') return Response.json({}, { status: 410 })
+      if (scenario === 'invalid') return Response.json({ errcode: 310000 })
+      if (scenario === 'limited') return Response.json({}, { status: 429 })
+      if (scenario === 'ambiguous') return Response.json({}, { status: 503 })
+      return Response.json({ errcode: 0 })
+    })
+    const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch,
+      'reply.schema', undefined, undefined, 'card')
+    const one = { memberId: 'm1', userId: 'u1', name: '甲' }
+    const notice: OutboundMessage = { ...mentionNotice({ projectNotice: 'true' }), format: 'markdown',
+      mentions: [one, { memberId: 'm2', userId: 'u2', name: '乙' }, one] }
+    if (scenario === 'limited') {
+      await expect(bot.send(notice)).rejects.toMatchObject({ status: 429 })
+      expect(request).toHaveBeenCalledTimes(2)
+      return
+    }
+    const result = await bot.send(notice)
+    expect(await bot.send(notice)).toEqual(result)
+    expect(String(request.mock.calls[1]![0])).toBe(route.webhook)
+    expect(JSON.parse(String(request.mock.calls[1]![1]?.body))).toEqual({
+      msgtype: 'text', text: { content: '@u1 @u2 请更新任务进度' }, at: { atUserIds: ['u1', 'u2'], isAtAll: false },
+    })
+    if (scenario === 'expired' || scenario === 'invalid') {
+      expect(result).toMatchObject({ transport: 'standard-card', mentionStatus: 'requested', providerReceiptId: 'fallback' })
+      expect(request).toHaveBeenCalledTimes(3)
+      expect(request.mock.calls[2]![0]).toBe(standardApi)
+      const body = JSON.parse(String(request.mock.calls[2]![1]?.body))
+      expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'u1', nickName: '甲' }, { userId: 'u2', nickName: '乙' }])
+      expect(JSON.parse(body.cardData).contents[0].text).toBe(notice.text)
+    } else {
+      expect(request).toHaveBeenCalledTimes(2)
+      expect(result).toMatchObject(scenario === 'success'
+        ? { transport: 'session-webhook', mentionStatus: 'requested' }
+        : { transport: 'session-webhook', mentionStatus: 'unknown', notDelivered: 'deliveryUnknown' })
+    }
+  })
+
+it.each(['absent', 'near expiry', 'expired'])('uses StandardCard for a proactive mention with a %s session', async state => {
   const route = dingTalkTrigger(raw, context)!.route
-  context.state.set(dingTalkRoute(route.conversationId), { ...route, expires: Date.now() + 60_000 })
-  const request = vi.fn(async (url: string | URL, _options?: RequestInit) => Response.json(
-    String(url).endsWith('/accessToken') ? token : { errcode: 0 },
+  if (state !== 'absent') context.state.set(dingTalkRoute('group'), { ...route, expires: state === 'near expiry' ? Date.now() + 1000 : 0 })
+  const request = vi.fn(async (url: string, _init?: RequestInit) => Response.json(
+    url.endsWith('/accessToken') ? token : { processQueryKey: 'confirmed' },
   ))
   const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch,
     undefined, undefined, undefined, 'card')
-  await expect(bot.send(mentionNotice())).resolves.toMatchObject({ mentionStatus: 'requested', transport: 'session-webhook' })
+  await expect(bot.send(mentionNotice())).resolves.toMatchObject({ mentionStatus: 'requested', transport: 'standard-card',
+    providerReceiptId: 'confirmed' })
   const [url, options] = request.mock.calls[1]!
-  expect(String(url)).toBe(route.webhook)
-  expect(JSON.parse(String(options?.body))).toEqual({ msgtype: 'text', text: { content: '@reviewer 请更新任务进度' },
-    at: { atUserIds: ['reviewer'], isAtAll: false } })
+  expect(String(url)).toBe(standardApi)
+  const body = JSON.parse(String(options?.body))
+  expect(body).toMatchObject({ cardTemplateId: 'StandardCard', cardBizId: expect.any(String), openConversationId: 'group',
+    robotCode: state === 'absent' ? 'client' : 'robot', pullStrategy: false })
+  expect(body.sendOptions).toEqual({ atAll: false, atUserListJson: JSON.stringify([{ userId: 'reviewer', nickName: 'Reviewer' }]) })
+  expect(JSON.parse(body.cardData)).toMatchObject({ header: { title: { text: '项目更新' } },
+    contents: [{ type: 'markdown', text: '请更新任务进度' }, { type: 'divider' },
+      { type: 'markdown', text: expect.stringContaining('Reviewer') }] })
   expect(request).toHaveBeenCalledTimes(2)
+})
+
+it('routes a list-only notice to each unique account once, never to the entire group', async () => {
+  const request = vi.fn(async (url: string, _init?: RequestInit) => Response.json(
+    url.endsWith('/accessToken') ? token : { processQueryKey: 'confirmed' },
+  ))
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch)
+  const first = { memberId: 'm1', userId: 'u1', name: '小一' }
+  const notice = mentionNotice()
+  notice.channel.address = { conversationId: 'group', projectNotice: 'true' }
+  notice.mentions = [first, { memberId: 'm2', userId: 'u2', name: '小二' }, first]
+  await Promise.all([bot.send(notice), bot.send(notice)])
+  const calls = request.mock.calls.filter(([url]) => url === standardApi)
+  expect(calls).toHaveLength(1)
+  const body = JSON.parse(String(calls[0]![1]?.body))
+  expect(body.sendOptions.atAll).toBe(false)
+  expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'u1', nickName: '小一' }, { userId: 'u2', nickName: '小二' }])
+  expect(body.cardData).not.toMatch(/u1|u2/)
 })
 
 it('switches to proactive @ when DingTalk explicitly rejects a stale session URL', async () => {
@@ -164,45 +238,121 @@ it('blocks required mentions with no capable transport and names the recipient i
     url.endsWith('/accessToken') ? token : { processQueryKey: 'sent' },
   ))
   const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch)
-  await expect(bot.send(mentionNotice())).resolves.toEqual({ mentionStatus: 'unavailable', mentionReason: 'transportUnavailable',
+  await expect(bot.send(mentionNotice({ mentionUserName: '' }))).resolves.toEqual({ mentionStatus: 'unavailable', mentionReason: 'transportUnavailable',
     notDelivered: 'mentionUnavailable' })
   expect(request).not.toHaveBeenCalled()
   await expect(bot.send(mentionNotice({ mentionPolicy: 'prefer', mentionUserId: '' })))
-    .resolves.toMatchObject({ mentionStatus: 'text', mentionReason: 'accountUnavailable', transport: 'application-group-api' })
+    .resolves.toMatchObject({ mentionStatus: 'text', mentionReason: 'accountUnavailable', transport: 'standard-card' })
   const body = JSON.parse(String(request.mock.calls[1]?.[1]?.body))
-  expect(body).not.toHaveProperty('atUserIds')
-  expect(JSON.parse(body.msgParam).content).toBe('请 Reviewer 查看\n\n请更新任务进度\n\n本条为文字提醒，未发起原生 @。')
+  expect(body.sendOptions).toEqual({ atAll: false })
+  expect(JSON.parse(body.cardData).contents[0].text).toBe('请更新任务进度')
+  expect(JSON.parse(body.cardData).contents[2].text).toContain('Reviewer')
+  expect(body.cardData).not.toContain('原生 @')
+})
+
+it.each(['targeted', 'broadcast', 'unbound'])('falls back to one ordinary Markdown message after a rejected %s card', async mode => {
+  const request = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url.endsWith('/accessToken')) return Response.json(token)
+    if (url === standardApi) return Response.json({ code: 'invalid.card' }, { status: 400 })
+    return Response.json({ processQueryKey: 'markdown-accepted' })
+  })
+  const bot = () => new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch)
+  const notice = mentionNotice(mode === 'unbound' ? { mentionPolicy: 'prefer', mentionUserId: '' } : {})
+  if (mode === 'broadcast') notice.channel.address = { conversationId: 'group', projectNotice: 'true' }
+  notice.title = '进展跟进'
+  notice.origin = { projectId: 'project', taskId: '1234abcd-1' }
+  notice.text = '「测试任务」进展跟进\n\n- **已完成** 第一轮\n- [查看记录](https://example.org/log)\n\n〔任务 1234abcd〕'
+  const result = await bot().send(notice)
+  expect(result).toMatchObject({ transport: 'application-group-api', providerReceiptId: 'markdown-accepted' })
+  if (mode === 'broadcast') expect(result).not.toHaveProperty('mentionStatus')
+  else expect(result).toMatchObject({ mentionStatus: 'text', mentionReason: 'providerRejected' })
+  expect(await bot().send(notice)).toEqual(result)
+  expect(request.mock.calls.map(([url]) => url).slice(1)).toEqual([standardApi, groupApi])
+  const payload = JSON.parse(String(request.mock.calls[2]![1]?.body))
+  expect(payload).toMatchObject({ msgKey: 'sampleMarkdown', openConversationId: 'group' })
+  expect(payload).not.toHaveProperty('atUserIds')
+  const { title, text } = JSON.parse(payload.msgParam)
+  expect(title).toBe('进展跟进')
+  expect(text).toContain('**测试任务**\n\n- **已完成** 第一轮\n- [查看记录](https://example.org/log)')
+  expect(text).toContain('〔任务 1234abcd〕')
+  expect(text.includes('Reviewer')).toBe(mode !== 'broadcast')
+  expect(text).not.toMatch(/<font|@reviewer|原生 @/)
+})
+
+it('does not resend an unconfirmed broadcast or fall back on a failed Markdown receipt', async () => {
+  const request = vi.fn(async (url: string) => {
+    if (url.endsWith('/accessToken')) return Response.json(token)
+    if (url === standardApi) return Response.json({}, { status: 403 })
+    return Response.json({}, { status: 503 })
+  })
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch)
+  const notice = mentionNotice()
+  notice.channel.address = { conversationId: 'group', dailyProgressSlot: 'morning' }
+  const result = await bot.send(notice)
+  expect(result).toEqual({ transport: 'application-group-api', notDelivered: 'deliveryUnknown' })
+  expect(await bot.send(notice)).toEqual(result)
+  expect(request).toHaveBeenCalledTimes(3)
+})
+
+it('does not downgrade an explicitly required mention to an ordinary group post', async () => {
+  const request = vi.fn(async (url: string) => url.endsWith('/accessToken') ? Response.json(token)
+    : Response.json({}, { status: 400 }))
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch)
+  expect(await bot.send(mentionNotice({ explicitMentionMemberId: 'member' }))).toMatchObject({
+    transport: 'standard-card', notDelivered: 'mentionUnavailable' })
+  expect(request).toHaveBeenCalledTimes(2)
+})
+
+it('keeps the exact text of numbered team reminders and escapes directory labels separately', () => {
+  const notice = mentionNotice({ teamId: 'team', teamCheckMember: 'member' })
+  const text = '团队进展跟进\n1. 【项目一】准备材料 〔任务 1234abcd〕\n2. 【项目二】准备评审 〔任务 4567defa〕'
+  const { cardData } = dingTalkNotice(notice, text, 'A</font>[x](https://example.org)')
+  expect(cardData.contents[0]).toEqual({ type: 'markdown', id: 'notice', text })
+  expect(cardData.contents.at(-1)?.text).not.toContain('A</font>')
+  expect(cardData.contents.at(-1)?.text).not.toContain('[x](')
+})
+
+it('keeps a long title in the wrapping body once and preserves quoted review references', () => {
+  const notice = mentionNotice()
+  notice.title = '「实验」· 对比两组不同部署参数下训练吞吐量和显存占用情况'
+  const text = '**' + notice.title + '**\n\n**状态：**待验证\n\n〔验收 abc123〕'
+  const { cardData } = dingTalkNotice(notice, text)
+  expect(cardData.header.title.text).toBe('任务动态')
+  expect(cardData.contents).toEqual([{ type: 'markdown', id: 'notice', text }])
 })
 
 it.each([
-  { response: { spaceId: 'group', success: true, carrierId: 'card-1' }, status: 200, outcome: 'requested' },
-  { response: { spaceId: 'other-group', success: true, carrierId: 'card-1' }, status: 200, outcome: 'unknown' },
-  { response: { spaceId: 'group', success: false }, status: 200, outcome: 'unavailable' },
-  { response: { code: 'invalid.user' }, status: 400, outcome: 'unavailable' },
+  { response: { processQueryKey: 'card-1' }, status: 200, outcome: 'requested' },
+  { response: { code: 'ServiceUnavailable' }, status: 503, outcome: 'unknown' },
   { response: {}, status: 200, outcome: 'unknown' },
-  { response: { spaceId: 'group', success: true }, status: 200, outcome: 'unknown' },
-])('mentions a member in the IM group delivery model and checks the matching receipt ($outcome)', async ({ response, status, outcome }) => {
-  const request = vi.fn(async (url: string, init?: RequestInit) => url.endsWith('/accessToken')
-    ? Response.json(token) : Response.json('spaceId' in response ? { success: true, result: {
-      outTrackId: JSON.parse(String(init?.body)).outTrackId, deliverResults: [{ spaceType: 'IM_GROUP', ...response }],
-    } } : response, { status }))
-  // A published reply template can coexist with the public notification card.
-  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'template.schema')
-  const notice = mentionNotice()
-  const result = await bot.send(notice)
-  expect(result).toMatchObject({ mentionStatus: outcome, transport: 'group-mention-card' })
+  { response: { processQueryKey: ' ' }, status: 200, outcome: 'unknown' },
+  { response: { success: false, processQueryKey: 'card-1' }, status: 200, outcome: 'unknown' },
+])('checks the StandardCard receipt and never duplicates the send ($outcome)', async ({ response, status, outcome }) => {
+  const request = vi.fn(async (url: string) => url.endsWith('/accessToken')
+    ? Response.json(token) : Response.json(response, { status }))
+  const bot = () => new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'template.schema')
+  const notice = mentionNotice({ mentionPolicy: 'prefer' })
+  const result = await bot().send(notice)
+  expect(result).toMatchObject({ mentionStatus: outcome, transport: 'standard-card' })
   expect(result).not.toHaveProperty('nativeMention')
-  const [url, init] = request.mock.calls[1]!
-  expect(url).toBe('https://api.dingtalk.com/v1.0/card/instances/createAndDeliver')
-  const body = JSON.parse(String(init?.body))
-  expect(body).toMatchObject({ cardTemplateId: '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema', outTrackId: expect.any(String),
-    openSpaceId: 'dtv1.card//IM_GROUP.group', userIdType: 1, imGroupOpenDeliverModel: { robotCode: 'client' },
-    cardData: { cardParamMap: { flowStatus: '3', msgContent: '请更新任务进度' } } })
-  expect(body.imGroupOpenDeliverModel.atUserIds).toEqual({ reviewer: 'Reviewer' })
+  expect(request.mock.calls[1]![0]).toBe(standardApi)
   if (outcome === 'requested') expect(result).toMatchObject({ providerReceiptId: 'card-1' })
   else expect(result).toHaveProperty('notDelivered')
-  await bot.send(notice)
+  expect(await bot().send(notice)).toEqual(result)
   expect(request).toHaveBeenCalledTimes(2)
+})
+
+it('lets the outbox retry a rate-limited StandardCard with the same idempotency key', async () => {
+  let limited = true
+  const request = vi.fn(async (url: string, _init?: RequestInit) => url.endsWith('/accessToken') ? Response.json(token)
+    : limited ? Response.json({}, { status: 429 }) : Response.json({ processQueryKey: 'accepted' }))
+  const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch)
+  await expect(bot.send(mentionNotice())).rejects.toMatchObject({ status: 429 })
+  limited = false
+  await expect(bot.send(mentionNotice())).resolves.toMatchObject({ transport: 'standard-card', mentionStatus: 'requested' })
+  const calls = request.mock.calls.filter(([url]) => url === standardApi)
+  expect(calls).toHaveLength(2)
+  expect(calls[0]![1]?.body).toEqual(calls[1]![1]?.body)
 })
 
 it.each([200, 410, 503, 429])('uses the live group session first and handles HTTP %i without duplicate mentions', async status => {
@@ -271,11 +421,11 @@ it.each(['different conversation', 'near expiry', 'wrong host'])('does not send 
   const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch,
     undefined, undefined, undefined, 'card')
   const result = await bot.send(mentionNotice({ triggerId: origin.id }))
-  expect(result).toMatchObject({ transport: 'group-mention-card', notDelivered: 'deliveryUnknown' })
-  expect(request.mock.calls.slice(1).map(([url]) => String(url))).toEqual(['https://api.dingtalk.com/v1.0/card/instances/createAndDeliver'])
+  expect(result).toMatchObject({ transport: 'standard-card', notDelivered: 'deliveryUnknown' })
+  expect(request.mock.calls.slice(1).map(([url]) => String(url))).toEqual([standardApi])
 })
 
-it('can still mention on a public card if the project template is rejected and the session expired', async () => {
+it('can still mention on a StandardCard if the project template is rejected and the session expired', async () => {
   origin.meta.projectDiscussion = true
   context.state.set(dingTalkRoute('group'), { ...dingTalkTrigger(raw, context)!.route, expires: 0 })
   const templates: string[] = []
@@ -283,14 +433,16 @@ it('can still mention on a public card if the project template is rejected and t
     if (url.endsWith('/accessToken')) return Response.json(token)
     const body = JSON.parse(String(init?.body))
     templates.push(body.cardTemplateId)
-    expect(body.imGroupOpenDeliverModel.atUserIds).toEqual({ reviewer: 'Reviewer' })
-    if (body.cardTemplateId === 'reply.schema') return Response.json({}, { status: 403 })
-    return Response.json({ success: true, result: { outTrackId: body.outTrackId,
-      deliverResults: [{ spaceId: 'group', spaceType: 'IM_GROUP', success: true, carrierId: 'public' }] } })
+    if (body.cardTemplateId === 'reply.schema') {
+      expect(body.imGroupOpenDeliverModel.atUserIds).toEqual({ reviewer: 'Reviewer' })
+      return Response.json({}, { status: 403 })
+    }
+    expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'reviewer', nickName: 'Reviewer' }])
+    return Response.json({ processQueryKey: 'standard' })
   }
   const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch, 'reply.schema')
-  expect(await bot.send(mentionNotice({ triggerId: origin.id }))).toMatchObject({ mentionStatus: 'requested', providerReceiptId: 'public' })
-  expect(templates).toEqual(['reply.schema', '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema'])
+  expect(await bot.send(mentionNotice({ triggerId: origin.id }))).toMatchObject({ mentionStatus: 'requested', providerReceiptId: 'standard' })
+  expect(templates).toEqual(['reply.schema', 'StandardCard'])
 })
 
 it('creates a single completed project card without an audience and leaves worker receipts alone', async () => {

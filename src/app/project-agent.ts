@@ -1,4 +1,5 @@
 /** Event-driven project management. Model turns propose tool calls, which commit through the ordered queue. */
+import { TeamConversation } from './team-conversation.ts'
 import { z } from 'zod'
 import { key, type OutboundMessage } from '../core/index.ts'
 import { KV } from '../kv.ts'
@@ -123,7 +124,20 @@ export class ProjectAgent {
     if (this.reactions.has(type)) throw new Error(`Project Agent reaction already installed: ${type}`)
     this.reactions.set(type, reaction)
   }
+  private readonly team: TeamConversation
+
+  submitTeam(teamId: string, input: Omit<z.input<typeof ProjectMessage>, 'projectId'>) {
+    const message = ProjectMessage.omit({ projectId: true }).parse(input)
+    const enabled = this.host.events.settings(message.channel.source, projectMessageReceived.type).enabled
+    const id = key('team-message', teamId, message.channel.source, message.messageId)
+    if (enabled) this.host.effects.enqueue('team-message', id, { teamId, message })
+    return { id, status: enabled ? 'queued' as const : 'disabled' as const }
+  }
+
   constructor(private readonly host: Host) {
+    this.team = new TeamConversation(host, message => this.submit(message))
+    host.effects.handle('team-message', (job, id) => this.team.receive(job, id),
+      { ordered: true, limit: () => host.runnable() ? 1 : 0 })
     this.attachments = new ProjectAttachments(host.attachmentDirectory, host.channels)
     host.events.register('project-agent', [proposed])
     host.events.handle(projectMessageReceived.type, (event, options) => {
@@ -293,7 +307,8 @@ export class ProjectAgent {
     const { channel, projectId } = run.message
     const assignedWork = !!run.event && !!run.message.actorId
     const conversation = run.event ? assignedWork ? run.replyChannel : undefined : channel
-    const history = conversation ? recentProjectConversation(host.store, { projectId, channel: conversation }, runId) : []
+    const history = conversation ? recentProjectConversation(host.store, { projectId, channel: conversation }, runId,
+      snapshot.project.teamId && run.message.actorId || undefined) : []
     const teamSkills = run.event ? undefined : host.teamSkills?.()
     const allowed = this.allowedTools(run)
     const groupReply = !run.event && host.channels.supports(channel.source)
@@ -427,6 +442,9 @@ export class ProjectAgent {
         const tool = value.toolVersion === undefined
           ? call.tool === 'task.start' ? 'execution.start' : call.tool === 'task.begin' ? 'task.start' : call.tool
           : call.tool
+        const target = run.message.channel.address.teamTaskId
+        if (target && (args.taskId !== undefined && args.taskId !== target || tool === 'task.create'))
+          throw new ProjectError(409, '请只处理本次引用对应的任务。')
         if (run.event && (!allowed.includes(tool) || (args.taskId !== undefined && args.taskId !== run.event.taskId)))
           throw new ProjectError(403, 'Autonomous follow-up is limited to the event task and its published tools')
         if (tool === 'review.decide' && (run.steps.some(previous => previous.results.some(result => result.closureTaskId === args.taskId)) ||

@@ -1,4 +1,5 @@
 /** Project operations exposed to the management Agent, using the same domain methods as the board. */
+import { teamVisible } from './member-sync.ts'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
@@ -225,6 +226,8 @@ export class ProjectTools {
         summary: '会话偏好更新已登记；确认保存结果后再承诺后续生效。', data: host.communication.update(context, args.revision, args.value),
       })))
     this.register(operation('member.add', '把团队目录中已有的成员加入当前项目。', z.strictObject({ memberId: id }), (context, args) => {
+      if (this.projects.detail(context.projectId).teamId)
+        throw new ProjectError(403, '请通过团队名册管理成员。')
       const result = change(context, { kind: 'add-member', memberId: args.memberId })
       return { summary: `已将「${result.members.find(member => member.id === args.memberId)!.name}」加入项目` }
     }))
@@ -354,9 +357,10 @@ export class ProjectTools {
   snapshot(projectId: string, channel?: ChannelRef) {
     const project = this.projects.detail(projectId)
     const tasks = project.tasks.map(({ progress, ...task }) => ({ ...task, deliveryReview: deliveryReviewState(task, project.tasks),
-      ...(progress?.length ? { progress: progress.slice(-5)
-        .map(({ original: _original, ...record }) => ({ ...record, summary: record.summary.slice(0, 1000) })) } : {}) }))
-    return { now: new Date().toISOString(), project: { ...project, tasks }, directory: this.projects.members().map(({ id, name }) => ({ id, name })), capabilities: this.host.capabilities(channel),
+      ...(progress?.length ? { progress: progress.filter(entry => !project.teamId || teamVisible(entry)).slice(-5)
+        .map(({ original: _original, ...record }) => ({ ...record, summary: record.summary.slice(0, 1000),
+          ...(project.teamId && record.source === 'member-api' && { links: [], files: undefined }) })) } : {}) }))
+    return { now: new Date().toISOString(), project: { ...project, tasks }, directory: (project.teamId ? project.members : this.projects.members()).map(({ id, name }) => ({ id, name })), capabilities: this.host.capabilities(channel),
       conversationPreference: channel ? this.host.communication.read(channel) : undefined,
       scheduledChecks: this.host.progress?.()?.checks(projectId) ?? [],
       repositoryFacts: project.tasks.flatMap(task => taskRemoteFacts(this.host.store, project, task).map(fact => ({ taskId: task.id, ...fact }))),
@@ -369,6 +373,9 @@ export class ProjectTools {
 
   authorize(context: Pick<ProjectToolContext, 'projectId' | 'actorId' | 'channel'>): void {
     const project = this.projects.detail(context.projectId)
+    const teamId = context.channel.address.routedTeamId
+    if (teamId && (teamId !== project.teamId || project.status === 'archived'))
+      throw new ProjectError(403, '项目已离开当前团队，请重新指定项目。')
     if (context.actorId === null && context.channel.source === 'request') return
     if (!context.actorId || !project.memberIds.includes(context.actorId)) throw new ProjectError(403, '请先登记为这个项目的成员。')
     if (context.channel.source !== 'request' && !this.host.channels.authorize(project, context.channel,

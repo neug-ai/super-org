@@ -1,5 +1,6 @@
 # Super-Org 文档
 
+- [团队总览与多项目提醒](team-projects.zh-CN.md)介绍共享名册、钉钉群、个人 Agent 和工作日提醒。
 - [项目协作指南](project-guide.zh-CN.md)说明团队从讨论、开工、跟进到人工验收的操作。
 - [部署与运维](deployment.zh-CN.md)说明启动、配置、升级和数据迁移。
 - [个人 Agent 接入](member-agent.zh-CN.md)说明授权、个人 API、进度上报、群消息和回执。

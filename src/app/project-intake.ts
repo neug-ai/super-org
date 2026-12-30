@@ -47,7 +47,7 @@ export function submitFirstProjectMinutes(planning: ProjectPlanning, trigger: Tr
 }
 
 export function submitProjectConversation(agent: ProjectAgent, projects: Projects, projectId: string, actorId: string,
-  scope: string, message: Omit<z.input<typeof ProjectMessage>, 'projectId' | 'actorId' | 'mentions'>, mentioned: readonly (string | null)[] = []) {
+  scope: string, message: Omit<z.input<typeof ProjectMessage>, 'projectId' | 'actorId' | 'mentions'>, mentioned: readonly (string | null)[] = [], teamId?: string) {
   const members = new Map<string, { memberId: string; name: string }>()
   let unresolvedCount = 0
   for (const id of new Set(mentioned.slice(0, 50))) {
@@ -55,6 +55,7 @@ export function submitProjectConversation(agent: ProjectAgent, projects: Project
     if (person) members.set(person.id, { memberId: person.id, name: person.name })
     else unresolvedCount++
   }
-  return agent.submit({ ...message, projectId, actorId,
-    ...(members.size || unresolvedCount ? { mentions: { members: [...members.values()], unresolvedCount } } : {}) })
+  const input = { ...message, actorId,
+    ...(members.size || unresolvedCount ? { mentions: { members: [...members.values()], unresolvedCount } } : {}) }
+  return teamId ? agent.submitTeam(teamId, input) : agent.submit({ ...input, projectId })
 }

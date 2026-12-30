@@ -26,7 +26,7 @@ CODEX_SANDBOX=workspace-write
 
 ## 钉钉项目群
 
-在钉钉应用中启用机器人和 Stream 接入，发布并把机器人加入群。使用同一机器人时保留一个接收服务。在 `.env` 同时填写 `DINGTALK_CLIENT_ID` 和 `DINGTALK_CLIENT_SECRET`。若要从空群提交首次纪要建项，将 `DINGTALK_OPEN_CONVERSATION_ID` 设为该群会话 ID。已有项目也可在项目设置中绑定会话 ID。
+在钉钉应用中启用机器人和 Stream 接入，发布并把机器人加入群。使用同一机器人时保留一个接收服务。在 `.env` 同时填写 `DINGTALK_CLIENT_ID` 和 `DINGTALK_CLIENT_SECRET`。若要从空群提交首次纪要建项，将 `DINGTALK_OPEN_CONVERSATION_ID` 设为该群会话 ID。已有项目也可在项目设置中绑定会话 ID。若同一群管理多个项目，请先在本机「团队总览」中预览并确认共享范围。详见[一个钉钉群管理多个项目](team-projects.zh-CN.md)。
 
 附件下载返回 `Forbidden.AccessDenied.IpNotInWhiteList` 时，请到当前应用的「开发管理 → 服务器出口 IP」核对钉钉报错中看到的出口地址。保存正确的出口 IP 后再重试下载。Stream 已连接时，服务端下载仍需通过这个检查。 [钉钉服务端接口常见问题](https://dingtalk.apifox.cn/doc-3662574)
 
@@ -38,7 +38,7 @@ CODEX_SANDBOX=workspace-write
 
 钉钉 Stream 负责收消息和确认接收。需要 @ 成员的项目回复优先通过当前群的有效会话地址发送，启用自定义模板时也遵循此顺序。无需配置入站 Webhook 服务。已登记成员单独发送“我的任务”或“查看我的任务”，系统在默认消息处理规则下直接根据看板列出本人任务。带引用、附件、其他成员或额外指令的消息仍由项目 Agent 处理。
 
-`DINGTALK_PROACTIVE_MENTION=card` 的定向提醒优先使用同一群仍有效的会话 webhook 发送文本 @。会话地址不可用时，改用钉钉群卡片投放，需要「互动卡片实例写权限」（`Card.Instance.Write`），使用公开模板。已有 `DINGTALK_CARD_TEMPLATE_ID` 的部署默认也使用这条提醒通道，自定义模板用于接收和处理回执。`group-api` 保留为可选的主动群发方式。[钉钉卡片配置](../cards/README.md)
+`DINGTALK_PROACTIVE_MENTION=card` 是默认设置。无指定收件人的晨报等通知使用内置 StandardCard。定向提醒优先使用同群有效的会话 webhook 发送一条文字 @。群成员 @ 机器人时，钉钉会在入站消息里提供会话地址和过期时间。会话缺失、过期或明确拒绝时，提醒改用内置 StandardCard，无需发布自定义模板。钉钉明确拒收卡片时，普通项目通知会改发一条支持 Markdown 的群消息。定向通知使用当前企业中绑定的钉钉账号。原有 `group-api` 仅在显式配置时使用。`DINGTALK_CARD_TEMPLATE_ID` 用于对话和工单回执。[钉钉卡片配置](../cards/README.md)
 
 在「推进记录 → 通知回执」可以查看实际通道和 @ 状态。「已请求原生 @」表示平台接受了带 @ 的请求，客户端呈现和收件人提示需在钉钉验证。定时跟进和用户明确请求的 @ 需要定向投递。允许降级的生命周期通知会标明收件人和「仅文字提醒」。请求超时后若投递结果未知，先查看群消息再决定是否重新发起。
 

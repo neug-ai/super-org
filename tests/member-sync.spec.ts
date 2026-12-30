@@ -304,3 +304,59 @@ it('requires opt-in per device, rechecks the team and removes invitations when e
   expect(await access(chris)).toBe(404)
   expect(await access(ben)).toBe(200)
 })
+
+it('shares a team roster, schedules, member API, web and group progress without expanding a child-only device', async () => {
+  const { h, p, other, projects, change, alice, ben, chris, authorize } = await setup()
+  const base = change(p.id, { kind: 'project', value: { name: 'Core', dingTalkGroup: 'group',
+    dailyProgress: { timeZone: 'Asia/Shanghai', morning: '10:30', evening: '17:30' },
+    tracking: { timeZone: 'Asia/Shanghai', times: ['14:00'] } } })
+  const registration = { name: 'Engineering', sourceId: p.id, projects: [base, other].map(({ id, revision }) => ({ id, revision })) }
+  const view = await h.api('POST', 'projects/team', { ...registration, mode: 'preview' })
+  expect(view.body.memberCount).toBe(3)
+  expect((await h.api('POST', 'projects/team', { ...registration, mode: 'apply' })).status).toBe(200)
+  expect((await h.api('POST', 'projects/team', { ...registration, mode: 'apply' })).status).toBe(409)
+  alice.grant.scopes.push('projects:create')
+  ben.grant.scopes.push('projects:join')
+  chris.grant.projects = [other.id]
+  chris.grant.scopes.push('projects:join')
+  authorize()
+  const created = await alice.call('/projects', { name: 'Experiment', memberNames: ['Ben'] })
+  expect(created.status).toBe(200)
+  const { projectId } = await created.json()
+  const next = projects.detail(projectId)
+  expect(next).toMatchObject({ teamId: projects.detail(p.id).teamId, name: 'Experiment', agentSync: true,
+    dailyProgress: base.dailyProgress, tracking: base.tracking, dingTalkGroup: 'group',
+    participantIds: [alice.id, ben.id], memberIds: base.memberIds })
+  const task = change(projectId, { kind: 'task', value: { title: 'Compare results', ownerId: alice.id, status: 'in-progress' } }).tasks[0]!
+  projects.recordProgress(projectId, task.id, { summary: 'Report on board' }, { source: 'request', actorId: null, messageId: 'board' }, alice.id)
+  projects.recordProgress(projectId, task.id, { summary: 'Shared to group' }, { source: 'dingtalk', actorId: alice.id, messageId: 'group' })
+  await alice.call('/projects/' + projectId + '/tasks/' + task.id + '/progress', { summary: 'Private comment', notify: 'private' })
+  const events = (await ben.inbox('0', projectId)).events
+  expect(events.map((e: {type: string}) => e.type)).toEqual(['project.joined', 'project.progress', 'project.progress'])
+  expect(events[1].summary).toBe('Report on board')
+  const overview = await (await ben.call('/overview')).json()
+  expect(overview.teams[0].projects).toHaveLength(3)
+  expect(JSON.stringify(overview)).toContain('Shared to group')
+  expect(JSON.stringify(overview)).not.toContain('Private comment')
+  expect((await (await chris.call('/overview')).json()).teams[0].projects).toHaveLength(1)
+  expect((await chris.call('/projects/' + projectId + '/tasks')).status).toBe(404)
+  expect(() => change(p.id, { kind: 'remove-member', memberId: alice.id })).toThrow('移交')
+  expect(projects.detail(p.id).memberIds).toContain(alice.id)
+  change(other.id, { kind: 'remove-member', memberId: ben.id })
+  expect(projects.detail(projectId).memberIds).not.toContain(ben.id)
+  expect(await (await ben.call('/overview')).json()).toEqual({ teams: [] })
+  change(other.id, { kind: 'project', value: { name: 'Pilot', dailyProgress: { timeZone: 'UTC', morning: '08:00' } } })
+  expect(projects.detail(projectId).dailyProgress).toEqual({ timeZone: 'UTC', morning: '08:00' })
+  expect((await h.api('GET', 'projects/teams')).body).toMatchObject([{ name: 'Engineering', memberIds: [alice.id, chris.id] }])
+})
+
+it('refuses a stale or mixed-group team migration without altering independent boards', async () => {
+  const { p, other, projects, change } = await setup()
+  const base = change(p.id, { kind: 'project', value: { name: 'Source', dingTalkGroup: 'room' } })
+  const peer = change(other.id, { kind: 'project', value: { name: 'Peer', dingTalkGroup: 'elsewhere' } })
+  const input = { name: 'Group', sourceId: base.id, mode: 'apply' as const, projects: [base, peer] }
+  expect(() => projects.registerTeam(input)).toThrow('绑定了其他群')
+  expect(() => projects.registerTeam({ ...input, projects: [base, other] })).toThrow('changed')
+  expect(projects.detail(base.id).teamId).toBeUndefined()
+  expect(projects.detail(other.id).dingTalkGroup).toBe('elsewhere')
+})

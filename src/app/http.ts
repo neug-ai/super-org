@@ -9,7 +9,9 @@ import { TLSSocket } from 'node:tls'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { BlockList } from 'node:net'
 import { z } from 'zod'
-import { MemberInput, ProgressInput, ProjectChange, ProjectError, ProjectRegistration, Projects, type ProjectDetail, type ProjectExecution } from './projects.ts'
+import { previousWorkday, projectDate } from './tracking-schedule.ts'
+import { teamDigest, teamMissing, teamReminder, teamSnapshot } from './team-progress.ts'
+import { MemberInput, ProgressInput, ProjectChange, ProjectError, ProjectRegistration, TeamRegistration, TeamRestore, Projects, type ProjectDetail, type ProjectExecution } from './projects.ts'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -195,6 +197,10 @@ function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 
   'selectRobotPlanner' | 'runProjectTask' | 'followProjectTask' | 'stopProjectTask' | 'projectEvents' | 'projectAgent' | 'projectTools' | 'projectReviews' | 'communication' | 'projectProgress' | 'projectTracking' | 'projectHistory' | 'projectRepository'>, reviewAccess?: ProjectReviewAccess,
   localAdmin = !!host): Pick<Routes, ProjectRoute> {
   const projects = new Projects(store)
+  const checkMemberEdit = (id: string) => {
+    if (!localAdmin && store.keys(KV.projects.team).some(key => store.get(key)?.memberIds.includes(id)))
+      throw new ProjectError(403, '请由本机管理者调整团队成员。')
+  }
   const runtime = () => {
     if (!host) throw new ProjectError(409, 'Start the full Super-Org service to run project tasks')
     return host
@@ -305,8 +311,47 @@ function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 
         limit: z.coerce.number().int().min(1).max(200).optional() }).parse(query)
       return events().list({ ...options, workspaceOnly: workspaceOnly === 'true' })
     },
+    'GET projects/teams': () => {
+      const names = new Map(projects.members().map(m => [m.id, m.name]))
+      return store.keys(KV.projects.team).map(key => {
+        const team = store.get(key)!
+        return { id: team.id, name: team.name, memberIds: team.memberIds, groupCreatorIds: team.groupCreatorIds,
+          projects: teamSnapshot(projects.teamProjects(team.id), undefined, names) }
+      })
+    },
+    'POST projects/team': async ({ body }) => {
+      if (!localAdmin) throw new ProjectError(403, '请由本机管理者设置团队。')
+      const input = TeamRegistration.parse(await body())
+      const result = projects.registerTeam(input)
+      if (input.mode === 'apply') return result
+      const source = projects.detail(input.sourceId)
+      const daily = source.dailyProgress
+      if (!daily) return result
+      const date = projectDate(daily.timeZone, Date.now())
+      const selected = input.projects.map(p => projects.detail(p.id)).filter(p => p.status === 'active')
+        .sort((a, b) => a.name.localeCompare(b.name))
+      const reminders = daily.morning ? teamDigest(selected, previousWorkday(date), daily.timeZone, input.name) : []
+      if (daily.evening) for (const [id, items] of teamMissing(selected, date, daily.timeZone, store)) {
+        const member = source.members.find(m => m.id === id)
+        if (member && !isProjectAgent(member)) reminders.push(teamReminder(member.name, date, items))
+      }
+      return { ...result, reminders }
+    },
+    'PUT projects/team/creator': async ({ body }) => {
+      if (!localAdmin) throw new ProjectError(403, '请由本机管理者设置群建项权限。')
+      const value = z.strictObject({ teamId: z.uuid(), memberId: z.string().max(128), enabled: z.boolean() }).parse(await body())
+      return projects.setGroupCreator(value.teamId, value.memberId, value.enabled)
+    },
+    'POST projects/team/restore': async ({ body }) => {
+      if (!localAdmin) throw new ProjectError(403, '请由本机管理者恢复团队设置。')
+      return projects.restoreTeam(TeamRestore.parse(await body()))
+    },
     'GET projects': () => projects.list(),
-    'POST projects': async ({ body }) => projects.create(ProjectRegistration.parse(await body())),
+    'POST projects': async ({ body }) => {
+      const input = ProjectRegistration.parse(await body())
+      if (input.teamId && !localAdmin) throw new ProjectError(403, '请由本机管理者加入团队。')
+      return projects.create(input)
+    },
     'GET projects/issue': ({ query }) => runtime().projectIssue(z.string().trim().min(1).max(512).parse(query.url),
       z.string().min(1).max(128).optional().parse(query.projectId)),
     'GET projects/execution': () => ({ ...(host?.projectExecution() ?? { state: 'planning' }),
@@ -318,6 +363,8 @@ function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 
     'POST projects/:id/changes': async ({ params, body }) => {
       const request = ProjectChange.parse(await body(256 * 1024))
       const change = request.change
+      if (!localAdmin && ['project', 'add-member', 'new-member', 'remove-member'].includes(change.kind) && projects.detail(params.id).teamId)
+        throw new ProjectError(403, '请由本机管理者调整团队成员和设置。')
       if (change.kind === 'task-cancel' && !localAdmin) throw new ProjectError(403, '请由本机管理员在项目面板确认取消。')
       if (change.kind === 'task-status' && change.status === 'in-progress' &&
         projects.detail(params.id).tasks.find(task => task.id === change.id)?.status === 'todo')
@@ -352,8 +399,12 @@ function projectRoutes(store: Store, host?: Pick<HttpHost, 'projectExecution' | 
     },
     'GET members': () => projects.members(),
     'POST members': async ({ body }) => projects.saveMember(MemberInput.parse(await body())),
-    'PUT members/:id': async ({ params, body }) => projects.saveMember(MemberInput.parse(await body()), params.id),
-    'DELETE members/:id': ({ params }) => { projects.deleteMember(params.id); return { deleted: true } },
+    'PUT members/:id': async ({ params, body }) => {
+      const value = MemberInput.parse(await body())
+      checkMemberEdit(params.id)
+      return projects.saveMember(value, params.id)
+    },
+    'DELETE members/:id': ({ params }) => { checkMemberEdit(params.id); projects.deleteMember(params.id); return { deleted: true } },
   }
 }
 

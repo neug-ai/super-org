@@ -1,6 +1,6 @@
 {
   "name": "superorg",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "查询项目进度时自动汇总看板和成员已分享的详细进展，支持项目创建、任务分派、进度上报与定向建议。",
   "skills": "./skills/",
   "interface": {
