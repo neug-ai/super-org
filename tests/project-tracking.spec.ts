@@ -145,7 +145,7 @@ it.each(['group-api', 'card'] as const)('follows up through Mock DingTalk (%s), 
   await say('ping', 'C 那边麻烦帮我问一声。')
   await runtime.idle()
   expect(events('tracking.ping.requested')).toHaveLength(1)
-  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.stringContaining(mode === 'card' ? '/robot/interactiveCards/send' : '/robot/groupMessages/send') }])
+  expect(send()).toEqual([{ mentions: ['carol'], content: expect.stringContaining(question), url: expect.stringContaining(mode === 'card' ? '/robot/send?' : '/robot/groupMessages/send') }])
   const quote = send()[0]!.content
   expect(quote).toContain(task.id.slice(0, 8))
   await say('reply', ready, 'carol', group, quote)
@@ -159,7 +159,7 @@ it.each(['group-api', 'card'] as const)('follows up through Mock DingTalk (%s), 
   expect(history.body).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
     origin: { projectId: id, eventId: events('tracking.ping.requested')[0]!.id, taskId: task.id } })]) })
   expect(history.body).toMatchObject({ entries: expect.arrayContaining([expect.objectContaining({ delivery: expect.objectContaining({
-    status: 'sent', mentionStatus: 'requested', transport: mode === 'card' ? 'standard-card' : 'application-group-api',
+    status: 'sent', mentionStatus: 'requested', transport: mode === 'card' ? 'session-webhook' : 'application-group-api',
   }) })]) })
   await advance('16:00')
   expect(events('tracking.check.resolved').map(event => event.data)).toMatchObject([{ state: 'quiet' }, { state: 'queued' }])

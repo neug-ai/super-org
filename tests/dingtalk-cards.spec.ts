@@ -130,9 +130,54 @@ it('uses native text for an immediate reply, including when the reply was format
     at: { atUserIds: ['reviewer'], isAtAll: false } })
 })
 
-it.each(['absent', 'fresh', 'expired'])('uses StandardCard for a proactive mention with a %s session', async state => {
+it.each(['success', 'expired', 'invalid', 'ambiguous', 'timeout', 'limited'])(
+  'prefers one native text @ for a proactive card-mode reminder and handles %s safely', async scenario => {
+    const route = dingTalkTrigger(raw, context)!.route
+    context.state.set(dingTalkRoute('group'), { ...route, expires: Date.now() + 60_000 })
+    const request = vi.fn(async (url: string | URL, _init?: RequestInit) => {
+      if (String(url).endsWith('/accessToken')) return Response.json(token)
+      if (String(url) === standardApi) return Response.json({ processQueryKey: 'fallback' })
+      if (scenario === 'timeout') throw new Error('timeout')
+      if (scenario === 'expired') return Response.json({}, { status: 410 })
+      if (scenario === 'invalid') return Response.json({ errcode: 310000 })
+      if (scenario === 'limited') return Response.json({}, { status: 429 })
+      if (scenario === 'ambiguous') return Response.json({}, { status: 503 })
+      return Response.json({ errcode: 0 })
+    })
+    const bot = new DingTalk(context, { clientId: 'client', clientSecret: 'secret' }, () => {}, request as typeof fetch,
+      'reply.schema', undefined, undefined, 'card')
+    const one = { memberId: 'm1', userId: 'u1', name: '甲' }
+    const notice: OutboundMessage = { ...mentionNotice({ projectNotice: 'true' }), format: 'markdown',
+      mentions: [one, { memberId: 'm2', userId: 'u2', name: '乙' }, one] }
+    if (scenario === 'limited') {
+      await expect(bot.send(notice)).rejects.toMatchObject({ status: 429 })
+      expect(request).toHaveBeenCalledTimes(2)
+      return
+    }
+    const result = await bot.send(notice)
+    expect(await bot.send(notice)).toEqual(result)
+    expect(String(request.mock.calls[1]![0])).toBe(route.webhook)
+    expect(JSON.parse(String(request.mock.calls[1]![1]?.body))).toEqual({
+      msgtype: 'text', text: { content: '@u1 @u2 请更新任务进度' }, at: { atUserIds: ['u1', 'u2'], isAtAll: false },
+    })
+    if (scenario === 'expired' || scenario === 'invalid') {
+      expect(result).toMatchObject({ transport: 'standard-card', mentionStatus: 'requested', providerReceiptId: 'fallback' })
+      expect(request).toHaveBeenCalledTimes(3)
+      expect(request.mock.calls[2]![0]).toBe(standardApi)
+      const body = JSON.parse(String(request.mock.calls[2]![1]?.body))
+      expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'u1', nickName: '甲' }, { userId: 'u2', nickName: '乙' }])
+      expect(JSON.parse(body.cardData).contents[0].text).toBe(notice.text)
+    } else {
+      expect(request).toHaveBeenCalledTimes(2)
+      expect(result).toMatchObject(scenario === 'success'
+        ? { transport: 'session-webhook', mentionStatus: 'requested' }
+        : { transport: 'session-webhook', mentionStatus: 'unknown', notDelivered: 'deliveryUnknown' })
+    }
+  })
+
+it.each(['absent', 'near expiry', 'expired'])('uses StandardCard for a proactive mention with a %s session', async state => {
   const route = dingTalkTrigger(raw, context)!.route
-  if (state !== 'absent') context.state.set(dingTalkRoute('group'), { ...route, expires: state === 'fresh' ? Date.now() + 60_000 : 0 })
+  if (state !== 'absent') context.state.set(dingTalkRoute('group'), { ...route, expires: state === 'near expiry' ? Date.now() + 1000 : 0 })
   const request = vi.fn(async (url: string, _init?: RequestInit) => Response.json(
     url.endsWith('/accessToken') ? token : { processQueryKey: 'confirmed' },
   ))

@@ -725,11 +725,12 @@ export class DingTalk {
     const group = conversationId!
     const robotCode = route?.robotCode ?? this.credentials.clientId
     const standard = this.proactiveMention !== 'group-api'
-    // A cached webhook belongs to the conversation, not to the scheduled notice.
+    // A live session supports a visible text @. Only a missing session or a definite
+    // rejection permits a fallback card; a successful or uncertain send must stand alone.
     const routes: DingTalkTransport[] = []
     if (recipients.length && recipients.every(item => item.userId.trim())) {
       const named = recipients.every(item => item.name.trim())
-      if (triggerId && activeSessionWebhook(route)) routes.push('session-webhook')
+      if ((standard || triggerId) && activeSessionWebhook(route)) routes.push('session-webhook')
       if (projectReply && this.cardTemplateId && named) routes.push('group-mention-card')
       if (!standard) routes.push('application-group-api')
       else if (named) routes.push('standard-card')
