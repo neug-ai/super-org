@@ -428,7 +428,12 @@ it('sends one scheduled native group mention to the task owner with an expired s
   const body = JSON.parse(String(sent[0]![1]?.body))
   expect(body).toMatchObject({ openConversationId: group, cardTemplateId: 'StandardCard', robotCode: 'fixture-robot' })
   expect(JSON.parse(body.sendOptions.atUserListJson)).toEqual([{ userId: 'carol', nickName: '丙' }])
-  expect(JSON.parse(body.cardData).contents[0].text).toContain(question)
+  const card = JSON.parse(body.cardData)
+  expect(card.header.title.text).toBe('进展跟进')
+  expect(card.contents[0].text).toBe('**' + task.title + '**\n\n' + question)
+  expect(card.contents[1].type).toBe('divider')
+  expect(card.contents[2].text).toContain('丙')
+  expect(card.contents[2].text).toContain('〔任务 ' + task.id.slice(0, 8) + '〕')
   const history = (await h.api('GET', `projects/${id}/history`)).body
   expect(history).toMatchObject({ notifications: expect.arrayContaining([expect.objectContaining({ status: 'sent',
     transport: 'standard-card', mentionStatus: 'requested', origin: expect.objectContaining({ taskId: task.id }) })]) })

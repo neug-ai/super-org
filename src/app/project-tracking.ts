@@ -390,7 +390,7 @@ export class ProjectTracking {
         signature: captured.signature, at: this.now() })
       store.set(KV.projects.trackingLast(key(project.id, captured.taskId)), receiptId)
       const title = project.tasks.find(item => item.id === captured.taskId)!.title
-      this.host.notify({ id: receiptId, kind: 'notice', channel: audience.channel, mentions: audience.mentions,
+      this.host.notify({ id: receiptId, kind: 'notice', title: '进展跟进', channel: audience.channel, mentions: audience.mentions,
         text: (project.teamId ? '【' + project.name + '】' : '') + `「${title}」进展跟进\n\n${suggestion.question}\n\n${taskReference(captured.taskId)}`,
         origin: { projectId: project.id, taskId: captured.taskId, eventId } })
       outcome({ ...proposal, state: 'queued', reason: '提醒已登记，实际投递以发送回执为准。', receiptId }, captured.taskId)

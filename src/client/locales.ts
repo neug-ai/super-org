@@ -289,6 +289,7 @@ const TEXT = {
   'project.tracking.drop.channelGone': ['消息通道已不可达。', 'The message destination is no longer reachable.'],
   'project.tracking.drop.channelIgnored': ['消息通道已停用。', 'The message channel is disabled.'],
   'project.tracking.drop.mentionUnavailable': ['这条通知需要原生 @，定向投递没有完成。', 'This notification requires a native mention and was not delivered.'],
+  'project.tracking.drop.deliveryRejected': ['钉钉拒收了群通知，请检查应用和群配置。', 'DingTalk rejected the group notification. Check the app and group settings.'],
   'project.tracking.drop.deliveryUnknown': ['钉钉投递结果未知。请先核对群消息，避免重复提醒。', 'DingTalk delivery is uncertain. Check the group before retrying.'],
   'project.history.priority': ['当前需要关注', 'Needs attention'],
   'project.history.view.activity': ['活动时间线', 'Activity'],

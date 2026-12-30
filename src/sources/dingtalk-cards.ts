@@ -1,6 +1,7 @@
 /** DingTalk card transport; original Source KV and Outbox retain ownership of delivery and reply routing. */
 import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { family } from '../kv.ts'
+import type { dingTalkNotice } from './dingtalk-notice.ts'
 import type { SourceContext } from './host.ts'
 
 interface Card {
@@ -230,18 +231,14 @@ type GroupCardTarget = { conversationId: string; robotCode: string; recipients: 
 
 /** Ordinary interactive cards have their own API and a JSON-encoded native mention list. */
 export async function sendStandardCard(http: typeof fetch, token: string, messageId: string,
-  target: GroupCardTarget, content: { title: string; text: string }) {
+  target: GroupCardTarget, cardData: ReturnType<typeof dingTalkNotice>['cardData']) {
   const users = target.recipients.map(({ userId, name }) => ({ userId, nickName: name }))
-  // Keep the body intact for quoted task references. The visible heading is independent of native @ delivery.
-  const title = users.length ? content.title + ' · 提醒 ' + users.map(user => user.nickName).join('、') : content.title
   const response = await http('https://api.dingtalk.com/v1.0/im/v1.0/robot/interactiveCards/send', {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
     headers: { 'Content-Type': 'application/json', 'x-acs-dingtalk-access-token': token },
     body: JSON.stringify({ cardTemplateId: 'StandardCard', cardBizId: key('dingtalk-mention-notice', messageId),
       openConversationId: target.conversationId, robotCode: target.robotCode, pullStrategy: false,
-      cardData: JSON.stringify({ config: { autoLayout: true, enableForward: false },
-        header: { title: { type: 'text', text: title } },
-        contents: [{ type: 'markdown', id: 'notice', text: content.text }] }),
+      cardData: JSON.stringify(cardData),
       sendOptions: { atAll: false, ...(users.length && { atUserListJson: JSON.stringify(users) }) },
     }),
   })
