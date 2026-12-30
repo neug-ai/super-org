@@ -45,6 +45,17 @@ export function initMemberSync(store: Store, lifetime: AbortSignal) {
   `)
   const unobserve = store.observe(KV.projects.project, (current, previous) => {
     if (!current?.agentSync && !previous?.agentSync) return
+    // API reports are distributed by the authenticated request handler. Board and IM
+    // writes arrive here too. Only append new events, never replay old work on migration.
+    if (current?.teamId && current.agentSync && previous?.teamId === current.teamId && current.status !== 'archived') {
+      const offsets = new Map(previous.tasks.map(task => [task.id, task.progress?.length ?? 0]))
+      for (const task of current.tasks) for (const entry of task.progress?.slice(offsets.get(task.id) ?? 0) ?? []) {
+        const author = entry.reportedFor ?? entry.actorId
+        if (!author || !current.memberIds.includes(author) || entry.source === 'member-api' || !teamVisible(entry)) continue
+        const member = store.get(KV.projects.member(author))
+        if (member && !isProjectAgent(member)) distribute(store, author, current, task, { ...entry, author: member.name })
+      }
+    }
     const before = new Set(previous?.agentSync ? previous.memberIds : [])
     const after = new Set(current?.agentSync ? current.memberIds : [])
     for (const id of before) {
@@ -55,7 +66,27 @@ export function initMemberSync(store: Store, lifetime: AbortSignal) {
         deliver(store, current!.id, id, { type: 'project.joined' })
     }
   })
-  lifetime.addEventListener('abort', unobserve, { once: true })
+  // A pending, failed or private decision must never be visible through the next
+  // digest or an inbox before the group assessor has finished.
+  const stopNotices = store.observe(KV.communication.notice, (current, previous) => {
+    const team = current?.progress?.team
+    const origin = current?.message.origin
+    if (!team || !origin?.taskId || previous?.status !== 'pending' || current.status === 'pending' ||
+      current.status !== 'rendered' && current.reason !== 'routine' && current.reason !== 'plan') return
+    const project = store.get(KV.projects.project(origin.projectId))
+    if (!project || project.teamId !== team.id || project.status === 'archived' ||
+      JSON.stringify(project.memberIds) !== JSON.stringify(team.memberIds)) return
+    const task = project.tasks.find(item => item.id === origin.taskId)
+    const entry = task?.progress?.find(item => item.id === current.progress!.progressId)
+    if (!task || !entry?.actorId || task.ownerId !== entry.actorId || entry.source !== 'member-api' ||
+      entry.teamVisible !== false || !teamVisible({ ...entry, teamVisible: true })) return
+    entry.teamVisible = true
+    project.revision++
+    project.updatedAt = new Date().toISOString()
+    store.set(KV.projects.project(project.id), project)
+    if (team.sync && project.agentSync) distribute(store, entry.actorId, project, task, entry)
+  })
+  lifetime.addEventListener('abort', () => { unobserve(); stopNotices() }, { once: true })
 }
 
 export function readInbox(store: Store, grant: Grant, projects: Map<string, Project>, after: number,
@@ -82,13 +113,22 @@ export function readInbox(store: Store, grant: Grant, projects: Map<string, Proj
 
 const unsafe = /@|:\/\/|(?:^|\s)[/~\\]|[A-Za-z]:\\|(?:bearer\s+|-----begin )|(?:token|password|secret|api[_-]?key|口令|密钥|密码)\s*[:=：]|[\w-]{32,}|```/iu
 
+export function teamVisible(entry: TaskProgress) {
+  return (entry.source === 'member-api' ? entry.teamVisible === true : entry.teamVisible !== false) &&
+    !unsafe.test(entry.summary) && !unsafe.test(entry.blocker ?? '')
+}
+
 export function shareProgress(store: Store, grant: Grant, project: Project, task: ProjectTask, entry: TaskProgress) {
   if (!canSync(grant, project) || unsafe.test(entry.summary) || entry.blocker && unsafe.test(entry.blocker)) return 0
+  return distribute(store, grant.memberId, project, task, entry)
+}
+
+function distribute(store: Store, author: string, project: Project, task: ProjectTask, entry: TaskProgress) {
   let recipients = 0
   for (const id of project.memberIds) {
-    if (id === grant.memberId || isProjectAgent(store.get(KV.projects.member(id)))) continue
+    if (id === author || isProjectAgent(store.get(KV.projects.member(id)))) continue
     recipients++
-    deliver(store, project.id, id, { type: 'project.progress', from: { memberId: grant.memberId, name: entry.author },
+    deliver(store, project.id, id, { type: 'project.progress', from: { memberId: author, name: entry.author },
       taskId: task.id, taskTitle: task.title, status: task.status, summary: entry.summary, blocker: entry.blocker })
   }
   return recipients

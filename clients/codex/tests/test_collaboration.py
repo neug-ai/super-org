@@ -50,6 +50,13 @@ class Collaboration(unittest.TestCase):
         self.addCleanup(scope.stop)
         s.local_write("connection.json", dict(self.client.config, agentId=self.client.identity))
 
+    def test_overview_uses_one_read_without_consuming_inbox(self):
+        snapshot = {"teams": [{"name": "Lab", "projects": self.client.projects}]}
+        with patch("sys.argv", ["superorg.py", "overview"]), patch.object(s, "Client", return_value=self.client), \
+                patch.object(self.client, "call", return_value=snapshot) as call:
+            self.assertEqual(s.main(), snapshot)
+            call.assert_called_once_with("overview")
+
     def test_opt_in_hint_is_local_and_throttled(self):
         event = {"hook_event_name": "UserPromptSubmit", "cwd": str(Path.cwd()), "prompt": "private"}
         s.bind_project(self.client, ".", "Alpha")

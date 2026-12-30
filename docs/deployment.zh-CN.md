@@ -26,7 +26,7 @@ CODEX_SANDBOX=workspace-write
 
 ## 钉钉项目群
 
-在钉钉应用中启用机器人和 Stream 接入，发布并把机器人加入群。使用同一机器人时保留一个接收服务。在 `.env` 同时填写 `DINGTALK_CLIENT_ID` 和 `DINGTALK_CLIENT_SECRET`。若要从空群提交首次纪要建项，将 `DINGTALK_OPEN_CONVERSATION_ID` 设为该群会话 ID。已有项目也可在项目设置中绑定会话 ID。
+在钉钉应用中启用机器人和 Stream 接入，发布并把机器人加入群。使用同一机器人时保留一个接收服务。在 `.env` 同时填写 `DINGTALK_CLIENT_ID` 和 `DINGTALK_CLIENT_SECRET`。若要从空群提交首次纪要建项，将 `DINGTALK_OPEN_CONVERSATION_ID` 设为该群会话 ID。已有项目也可在项目设置中绑定会话 ID。若同一群管理多个项目，请先在本机「团队总览」中预览并确认共享范围。详见[一个钉钉群管理多个项目](team-projects.zh-CN.md)。
 
 附件下载返回 `Forbidden.AccessDenied.IpNotInWhiteList` 时，请到当前应用的「开发管理 → 服务器出口 IP」核对钉钉报错中看到的出口地址。保存正确的出口 IP 后再重试下载。Stream 已连接时，服务端下载仍需通过这个检查。 [钉钉服务端接口常见问题](https://dingtalk.apifox.cn/doc-3662574)
 

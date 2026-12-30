@@ -212,6 +212,8 @@ export class Runtime extends Service implements SourceHost {
       const channels = this.projectChannels = new ProjectChannels(store, this)
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
         prepare: message => bindDingTalkReply(runtime.context({ kind: 'dingtalk', health: [] }), communication?.prepare(message) ?? message),
+        refreshText: message => message.channel.address.teamCheckMember
+          ? this.projectTracking.refreshText(message) : this.projectTracking.daily.refreshText(message),
         obsolete: message => channels.obsolete(message) || this.projectTracking.obsolete(message) || this.projectTracking.daily.obsolete(message),
         acknowledgementId: (ticketId, trigger) => cardAcknowledgementId(runtime.context({ kind: 'dingtalk', health: [] }), ticketId, trigger),
         mirrors: message => githubMentionReplies(runtime.context({ kind: 'dingtalk', health: [] }), message) })

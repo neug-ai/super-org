@@ -1,4 +1,6 @@
 /** Manual and scheduled tracking share a read-only Agent decision and a guarded Outbox delivery. */
+import { waitingForCheck } from './team-progress.ts'
+import { teamVisible } from './member-sync.ts'
 import { z } from 'zod'
 import { key, type ChannelRef, type OutboundMessage } from '../core/index.ts'
 import { KV } from '../kv.ts'
@@ -13,14 +15,14 @@ import { taskExecution, taskReference } from './project-task-context.ts'
 import { effectiveProgress, ProjectError, Projects, type Member, type Project, type ProjectDetail, type ProjectTask } from './projects.ts'
 import { taskRemoteFacts } from './repository-delivery.ts'
 import type { Store } from './store.ts'
-import { inWorkingHours, trackingSlots } from './tracking-schedule.ts'
+import { inWorkingHours, projectDate, trackingSlots } from './tracking-schedule.ts'
 
 const source = 'tracking'
 const cooldown = 24 * 60 * 60_000
 const id = z.string().min(1).max(300)
 const Requested = z.strictObject({ actorId: id.nullable(), source: id, group: id.optional(), messageId: id,
   focus: z.string().trim().max(2000) })
-const Due = z.strictObject({ at: z.iso.datetime() })
+const Due = z.strictObject({ at: z.iso.datetime(), teamId: id.optional(), projects: z.array(id).optional() })
 const LegacySuggestion = z.strictObject({ taskId: id, recipientId: id, reason: z.string().trim().min(1).max(1000),
   evidenceRefs: z.array(id).min(1).max(12), question: z.string().trim().min(1).max(1000) })
 const Suggestion = LegacySuggestion.omit({ recipientId: true }).extend({ recipientIds: z.array(id).min(1).max(30) })
@@ -39,7 +41,9 @@ export const trackingDue = definition('tracking.check.due', '按项目时间表�
   '结合截止、影响和最近沟通，只选当前最值得问的一项。没有具体价值时保持安静。')
 export const trackingOutcome = { ...definition('tracking.check.resolved', '记录进展跟进的决定和实际登记结果。', Outcome), internal: true } as const
 
-export interface TrackingReminder { projectId: string; taskId: string; eventId: string; recipientId?: string; signature: string; at: number }
+interface TeamQuestion { projectId: string; taskId: string; signature: string; question: string; recipients: string[] }
+export interface TrackingReminder { projectId: string; taskId: string; eventId: string; recipientId?: string; signature: string; at: number
+  questions?: TeamQuestion[] }
 interface Host {
   store: Store
   channels: Pick<import('./project-channels.ts').ProjectChannels, 'forNotice' | 'target' | 'audience'>
@@ -97,8 +101,12 @@ export class ProjectTracking {
       (project, slot, now) => {
         if (!inWorkingHours(project.tracking!, now)) return
         const at = new Date(slot).toISOString()
-        host.events.publisher(source).publish({ id: key(trackingDue.type, project.id, at), type: trackingDue.type,
-          projectId: project.id, occurredAt: at, data: { at } })
+        const id = key(trackingDue.type, project.teamId ?? project.id, at)
+        if (host.events.get(source, id)) return
+        const scope = project.teamId && { teamId: project.teamId,
+          projects: this.projects.teamProjects(project.teamId).filter(p => p.status === 'active').map(p => p.id) }
+        host.events.publisher(source).publish({ id, type: trackingDue.type,
+          projectId: project.id, occurredAt: at, data: { at, ...(scope || {}) } })
       }, host.lifetime, this.now)
     this.daily = new DailyProgress({ ...host, now: this.now })
   }
@@ -140,7 +148,9 @@ export class ProjectTracking {
     if (!this.host.events.settings(source, event.type).enabled) return '已在事件设置关闭。'
     if (event.type === trackingDue.type) {
       const cursor = this.host.store.get(KV.projects.trackingClock(project.id))
-      const at = Date.parse(Due.parse(event.data).at)
+      const due = Due.parse(event.data)
+      if (project.teamId !== due.teamId) return '团队范围已变化。'
+      const at = Date.parse(due.at)
       if (project.status !== 'active' || !project.tracking || !cursor || at < cursor.since) return '项目自动检查或本次时间表已失效。'
       if (!inWorkingHours(project.tracking, this.now())) return '已经离开项目工作时段。'
       if (trackingSlots(project.tracking, this.now()).latest !== at) return '已有更新的检查时点。'
@@ -165,8 +175,8 @@ export class ProjectTracking {
       const ticket = taskExecution(project, item)
       if (ticket) add(`ticket:${ticket.id}`, { taskId: item.id, stage: ticket.stage, action: 'action' in ticket ? ticket.action : undefined,
         at: ticket.updatedAt, state: ticket.reportState, summary: ticket.summary.slice(0, 1000), question: ticket.question?.slice(0, 1000), answerSubmitted: !!ticket.answerSubmitted })
-      for (const { id, summary, blocker, author, at, source, links } of effectiveProgress(item.progress).slice(-5)) {
-        add(`progress:${id}`, { taskId: item.id, summary: summary.slice(0, 1000), blocker: blocker?.slice(0, 500), author, at, source, links: links.slice(0, 3) })
+      for (const { id, summary, blocker, author, at, source, links } of effectiveProgress(item.progress).filter(entry => !project.teamId || teamVisible(entry)).slice(-5)) {
+        add(`progress:${id}`, { taskId: item.id, summary: summary.slice(0, 1000), blocker: blocker?.slice(0, 500), author, at, source, links: project.teamId && source === 'member-api' ? [] : links.slice(0, 3) })
       }
     }
     describe(task)
@@ -196,29 +206,119 @@ export class ProjectTracking {
     // Keep the original signature when revalidating an already queued single-recipient reminder.
     const recipients = legacy ? questionMembers ?? roster.filter(member => member.id === task.ownerId) : roster
     const evidence = this.evidence(project, task)
-    const signature = key(JSON.stringify([project.name, project.objective, project.status, event.type === trackingDue.type ? project.tracking : null, recipients, evidence]))
+    const signature = key(JSON.stringify([project.name, project.objective, project.status,
+      event.type === trackingDue.type ? project.tracking : null, recipients, evidence,
+      ...(project.teamId ? [project.teamId, task.progress?.at(-1)?.id] : [])]))
     const last = this.host.store.get(KV.projects.trackingLast(key(project.id, task.id)))
     const reminder = last && this.host.store.get(KV.projects.trackingReminder(last))
     const receipt = last && this.host.store.receipts.get(last)
     return { taskId: task.id, evidence, signature, recipients, questionRef, questionMembers,
-      lastReminder: reminder && receipt ? { at: new Date(reminder.at).toISOString(), status: receipt.status, question: receipt.text } : undefined,
+      lastReminder: reminder && receipt ? { at: new Date(reminder.at).toISOString(), status: receipt.status,
+        question: reminder.questions?.find(q => q.projectId === project.id && q.taskId === task.id)?.question ?? receipt.text } : undefined,
       coolingDown: !!reminder && !!receipt && this.now() - reminder.at < cooldown }
   }
 
   private async analyse(eventId: string): Promise<void> {
-    const { events, store, lifetime } = this.host
+    const { events, store } = this.host
     const event = events.get(source, eventId)
     const outcomeId = key(trackingOutcome.type, eventId)
     if (event?.status !== 'applied' || !event.projectId || events.get(source, outcomeId)) return
     const outcome = (value: z.output<typeof Outcome>, taskId = event.taskId) => events.publisher(source).publish({
       id: outcomeId, type: trackingOutcome.type, projectId: event.projectId, taskId, causeId: event.id, data: value,
     })
-    const saved = store.get(KV.projects.project(event.projectId))
+    const due = event.type === trackingDue.type ? Due.parse(event.data) : undefined
+    if (!due?.teamId || !due.projects) return this.evaluate(event, outcome)
+    // Isolate evidence by project, then merge the validated suggestions by recipient.
+    const questions: TeamQuestion[] = []
+    const failed = new Set<string>()
+    for (const projectId of due.projects) {
+      try {
+        await this.evaluate({ ...event, projectId }, value => { if (value.state === 'failed') failed.add(projectId) }, questions)
+      } catch {
+        this.host.lifetime.throwIfAborted()
+        failed.add(projectId)
+      }
+    }
+    store.atomic(() => {
+      const byMember = new Map<string, TeamQuestion[]>()
+      for (const q of questions) for (const memberId of q.recipients) {
+        const list = byMember.get(memberId) ?? []
+        list.push(q)
+        byMember.set(memberId, list)
+      }
+      let sent = 0
+      for (const [memberId, list] of byMember) {
+        const current = this.liveQuestions(event, list, memberId)
+        if (!current.length) continue
+        const head = current[0]!
+        const receiptId = key('team-check', event.id, memberId)
+        const project = this.projects.detail(head.projectId)
+        const target = this.host.channels.target(project, project.members.find(m => m.id === memberId), 'dingtalk')
+        if (!target) continue
+        const audience = this.host.channels.audience(project.id, target, [memberId])
+        if (audience.errors.length || !audience.mentions.length || !this.host.channelAllowed(audience.channel)) continue
+        const channel = { ...audience.channel, address: { ...audience.channel.address, projectNotice: 'true',
+          teamId: due.teamId!, teamCheckMember: memberId, teamTasks: JSON.stringify(current.map(q => q.taskId)) } }
+        store.set(KV.projects.trackingReminder(receiptId), { projectId: project.id, taskId: head.taskId, eventId, recipientId: memberId,
+          signature: head.signature, questions: current, at: this.now() })
+        for (const q of current) store.set(KV.projects.trackingLast(key(q.projectId, q.taskId)), receiptId)
+        this.host.notify({ id: receiptId, kind: 'notice', channel, mentions: audience.mentions, text: this.questionText(current),
+          origin: { projectId: project.id, eventId, taskId: head.taskId } })
+        sent++
+      }
+      outcome({ state: sent ? 'queued' : failed.size ? 'failed' : 'quiet',
+        reason: `团队检查覆盖 ${due.projects!.length} 个项目，已登记 ${sent} 条提醒，${failed.size} 个项目未能完成判断。` })
+    })
+  }
+
+  private liveQuestions(event: ProjectEvent, questions: TeamQuestion[], member: string) {
+    return questions.filter(q => {
+      const current = this.current({ ...event, projectId: q.projectId }, q.taskId)
+      const task = this.host.store.get(KV.projects.project(q.projectId))?.tasks.find(t => t.id === q.taskId)
+      return task && !waitingForCheck(this.host.store, q.projectId, task, this.now()) &&
+        current?.signature === q.signature && current.recipients.some(m => m.id === member && m.channel)
+    })
+  }
+
+  private questionText(questions: TeamQuestion[]) {
+    const lines = ['团队进展跟进']
+    for (const q of questions) {
+      const p = this.host.store.get(KV.projects.project(q.projectId))!
+      const title = p.tasks.find(t => t.id === q.taskId)!.title
+      const subject = ('【' + p.name + '】' + title + ' · ' + q.question).replace(/\s+/gu, ' ')
+      const line = `${lines.length}. ${subject} ${taskReference(q.taskId)}`
+      if (lines.join('\n').length + line.length > 3400) break
+      lines.push(line)
+    }
+    return lines.join('\n')
+  }
+
+  refreshText(message: OutboundMessage) {
+    if (!message.channel.address.teamCheckMember) return message.text
+    const record = this.host.store.get(KV.projects.trackingReminder(message.id))
+    const event = record && this.host.events.get(source, record.eventId)
+    if (!event || !record?.questions || !record.recipientId) return
+    const questions = this.liveQuestions(event, record.questions, record.recipientId)
+    return questions.length ? this.questionText(questions) : undefined
+  }
+
+  private async evaluate(event: ProjectEvent, outcome: (value: z.output<typeof Outcome>, taskId?: string) => void,
+    batch?: TeamQuestion[]) {
+    const { store, events, lifetime } = this.host
+    const eventId = event.id
+    const saved = store.get(KV.projects.project(event.projectId!))
     const reason = saved ? this.unavailable(event, saved) : '项目已不存在。'
     if (reason) { outcome({ state: 'skipped', reason }); return }
-    const project = this.projects.detail(event.projectId)
+    const project = this.projects.detail(event.projectId!)
     const roster = this.roster(project, event)
-    const candidates = project.tasks.filter(task => available(task) && (!event.taskId || task.id === event.taskId))
+    const daily = batch && project.dailyProgress
+    const at = Date.parse(event.occurredAt ?? event.recordedAt)
+    const soon = daily?.morning && trackingSlots({ timeZone: daily.timeZone, times: [daily.morning] }, at - 1).next - at <= 30 * 60_000
+    const urgent = (task: ProjectTask) => task.blockedBy.length > 0 || task.priority === 'do' ||
+      task.dueDate && task.dueDate <= projectDate(project.tracking!.timeZone, at) ||
+      effectiveProgress(task.progress).filter(teamVisible).at(-1)?.blocker
+    const candidates = project.tasks.filter(task => available(task) && (!event.taskId || task.id === event.taskId) &&
+      (!batch || task.status !== 'in-review' && !waitingForCheck(store, project.id, task, this.now()) && (!soon || urgent(task))))
       .map(task => this.candidate(project, task, event, roster))
     if (!candidates.length) { outcome({ state: 'quiet', reason: '没有可跟进的未完成任务。' }); return }
     const planner = this.host.planner()
@@ -280,13 +380,18 @@ export class ProjectTracking {
         : current.coolingDown ? '同一任务近期已登记跟进，仍在冷却期。'
         : !audience ? '这些成员没有共同可用的项目群账号或群通道。' : undefined
       if (skip || !audience) { outcome({ ...proposal, state: 'skipped', reason: skip! }, captured.taskId); return }
+      if (batch) {
+        batch.push({ projectId: project.id, taskId: captured.taskId, signature: captured.signature, recipients: recipientIds,
+          question: suggestion.question })
+        return
+      }
       const receiptId = key('tracking-notice', event.id, captured.taskId)
       store.set(KV.projects.trackingReminder(receiptId), { projectId: project.id, taskId: captured.taskId, eventId,
         signature: captured.signature, at: this.now() })
       store.set(KV.projects.trackingLast(key(project.id, captured.taskId)), receiptId)
       const title = project.tasks.find(item => item.id === captured.taskId)!.title
       this.host.notify({ id: receiptId, kind: 'notice', channel: audience.channel, mentions: audience.mentions,
-        text: `「${title}」进展跟进\n\n${suggestion.question}\n\n${taskReference(captured.taskId)}`,
+        text: (project.teamId ? '【' + project.name + '】' : '') + `「${title}」进展跟进\n\n${suggestion.question}\n\n${taskReference(captured.taskId)}`,
         origin: { projectId: project.id, taskId: captured.taskId, eventId } })
       outcome({ ...proposal, state: 'queued', reason: '提醒已登记，实际投递以发送回执为准。', receiptId }, captured.taskId)
     })
@@ -305,6 +410,7 @@ export class ProjectTracking {
     if (!message.origin?.taskId) return false
     const reminder = this.host.store.get(KV.projects.trackingReminder(message.id))
     if (!reminder) return false
+    if (reminder.questions) return !this.refreshText(message) || !this.host.channelAllowed(message.channel)
     const event = this.host.events.get(source, reminder.eventId)
     const current = event && this.current(event, reminder.taskId, !!reminder.recipientId)
     return !current || current.signature !== reminder.signature || !this.host.channelAllowed(message.channel)

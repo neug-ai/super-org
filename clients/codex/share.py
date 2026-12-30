@@ -104,7 +104,7 @@ class Download(BaseHTTPRequestHandler):
         post = self.command == "POST"
         project = r"(?:projects/[A-Za-z0-9_-]{1,128}/)?"
         allowed = (rf"/agent/v1/(?:projects|{project}messages|activate|devices/revoke)" if post else
-                   rf"/agent/v1/(?:me|tasks|(?:operations|files)/[a-f0-9-]{{36}}|{project}inbox\?after=[0-9]{{1,16}})")
+                   rf"/agent/v1/(?:me|overview|tasks|(?:operations|files)/[a-f0-9-]{{36}}|{project}inbox\?after=[0-9]{{1,16}})")
         if not re.fullmatch(allowed, self.path):
             return self.reply(404)
         auth = self.headers.get("Authorization", "")

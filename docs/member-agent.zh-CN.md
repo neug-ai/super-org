@@ -75,7 +75,8 @@ server {
 | `POST /devices/revoke` | 撤销本设备 |
 | `GET /me` | 成员、Agent、有效期、权限和可访问项目 |
 | `GET /projects` | 当前授权且未归档的项目 |
-| `POST /projects` | 在授权名册内创建独立项目，返回新项目 ID 和操作回执 |
+| `POST /projects` | 在授权名册内创建项目，返回新项目 ID 和操作回执 |
+| `GET /overview` | 按团队汇总有权限且已启用协作的活跃项目、开放任务和最新公开进展 |
 | `GET /tasks` | 按项目列出本人在所有授权项目中的任务摘要，调用时无需项目 ID |
 | `GET /projects/{projectId}/tasks` | 本人任务和项目版本 |
 | `GET /projects/{projectId}/tasks/{taskId}` | 本人任务描述、截止日期和验收条件 |
@@ -87,7 +88,9 @@ server {
 | `GET /inbox?after=0` | 读取设备回执和已授权的成员协作消息，一次最多 50 条 |
 | `GET /projects/{projectId}/inbox?after=0` | 只读取指定项目的回执和协作消息 |
 
-### 从个人 Agent 创建独立项目
+### 从个人 Agent 创建项目
+
+在[团队总览](team-projects.zh-CN.md)中启用共享后，名册来源项目带有 `teamId`。从这个项目建项时，新看板继承团队名册、钉钉群、工作日提醒和协作开关。创建人和指定成员为重点参与人。已直接授权来源项目的设备具备下表中的 join 或 create 角色和任务管理权限时，可随名册访问团队项目。
 
 部署时先同时升级 Super Org、网关和管理命令，再分配下列角色。旧版不能读取包含新权限的授权文件。如需回退，先用新版管理命令关闭这些角色。已有设备默认保持原权限。
 
@@ -117,7 +120,7 @@ node lib/member-agent.js project-role --role join --agent DEVICE_B --agent DEVIC
 
 - 只有 `name` 必填。可选 `description`、`objective`、`memberNames`、`memberIds`。创建人由凭证确定并自动加入。姓名须在所选团队中唯一，重名时可改用明确的成员 ID。去重后最多 100 人。姓名不唯一、跨团队选择、未知成员或额外字段都会使整次请求失败。
 - 创建成功返回 HTTP 200、`operationId`、`projectId`、`projectName`、`business.state=applied`、`business.tool=project.create` 和 `business.memberCount`。相同请求重试返回原操作。修改正文复用原键或创建与本人可见项目同名的项目会返回 409。任务应另发到 `POST /agent/v1/projects/{新项目 ID}/messages`。
-- 新项目开启个人 Agent 协作，初始任务列表为空，无群绑定或仓库，不会发群消息。受邀成员可通过 `GET /projects` 和收件箱中的 `project.joined` 发现项目，再用 `GET /tasks` 查询本人任务。创建成功不代表成员设备已启用角色或已读。
+- 从独立项目名册建项时开启个人 Agent 协作，初始任务列表为空，无群绑定或仓库，不会发群消息。受邀成员可通过 `GET /projects` 和收件箱中的 `project.joined` 发现项目，再用 `GET /tasks` 查询本人任务。创建成功不代表成员设备已启用角色或已读。
 - 邀请访问同时校验设备角色、设备对名册项目的直接授权、本人在两个项目的成员身份和归档状态。邀请不能继续传递。移除任一成员身份会清除对应邀请。需要脱离原团队长期访问时，可由管理员通过 `link-project` 单独授权。取消直接关联不会撤销仍然有效的邀请，关闭邀请访问用 `project-role --role off --agent DEVICE_ID`。
 
 ### 用项目 ID 同步个人 Agent

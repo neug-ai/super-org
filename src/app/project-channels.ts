@@ -50,7 +50,7 @@ export class ProjectChannels {
 
   boundProject(channel: ChannelRef): Project | undefined {
     return this.store.keys(KV.projects.project).map(key => this.store.get(key)!).find(project =>
-      project.status !== 'archived' && this.matches(project, channel))
+      !project.teamId && project.status !== 'archived' && this.matches(project, channel))
   }
 
   authorize(project: Project, channel: ChannelRef, member: Member): boolean {
@@ -113,6 +113,14 @@ export class ProjectChannels {
 
   obsolete(message: OutboundMessage): boolean {
     const address = message.channel.address
+    if (address.teamReply) {
+      const team = this.store.get(KV.projects.team(address.teamReply))
+      const sender = address.teamSender && this.store.get(KV.projects.member(address.teamSender))
+      if (!team || !sender || team.dingTalkGroup !== address.conversationId || !team.memberIds.includes(sender.id)) return true
+      const source = this.store.get(KV.projects.project(team.sourceId))
+      return !source || !this.authorize(source, message.channel, sender) || !!message.mentions?.some(item =>
+        item.memberId !== sender.id || this.target(source, sender, message.channel.source, true)?.address.mentionUserId !== item.userId)
+    }
     const memberId = address.projectRecipientId ?? address.explicitMentionMemberId
     if (!memberId && !address.projectNotice || !message.origin?.projectId) return false
     const project = this.store.get(KV.projects.project(message.origin.projectId))

@@ -15,7 +15,7 @@ const unavailable = error(503, 'service_unavailable')
 
 function route(path: string) {
   switch (path) {
-    case 'me': case 'projects': case 'inbox': return { action: path }
+    case 'me': case 'overview': case 'projects': case 'inbox': return { action: path }
     case 'tasks': return { action: 'myTasks' }
     case 'messages': return { action: 'message' }
     case 'activate': return { action: 'activate' }

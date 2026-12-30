@@ -25,6 +25,7 @@ export function ProjectMembers({ t, project, canAdd, pending, create, add, addAg
       {addAgent && <Button variant="outline" size="sm" disabled={pending} onClick={addAgent}>{t('project.addAgentMember')}</Button>}
       <Button variant="primary" size="sm" icon={<Icon name="plus" size={14} />} onClick={create}>{t('project.newMember')}</Button>
     </div></div>
+    {project.teamId && <p className="dt-hint">{project.teamName} · {t('team.shared')}</p>}
     <p className="dt-hint">{t(project.members.length ? 'project.membersHelp' : 'project.membersEmptyHelp')}</p>
     {!!project.members.length && <ul className="dt-project-records">{project.members.map(member => {
       const tasks = project.tasks.filter(task => task.ownerId === member.id)

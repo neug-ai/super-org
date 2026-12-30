@@ -30,6 +30,10 @@ export interface Api {
   'POST requests': { body: { prompt: string }; response: { trigger_id: string; status: 'stored' } }
   'GET state': { response: StateView }
   'GET overview': { response: OverviewView }
+  'GET projects/teams': { response: { id: string; name: string; memberIds: string[]; groupCreatorIds: string[]; projects: ReturnType<typeof import('./team-progress.ts').teamSnapshot> }[] }
+  'PUT projects/team/creator': { body: { teamId: string; memberId: string; enabled: boolean }; response: { enabled: boolean } }
+  'POST projects/team/restore': { body: import('./projects.ts').TeamRestore; response: { restored: number } }
+  'POST projects/team': { body: import('./projects.ts').TeamRegistration; response: import('./projects.ts').TeamPreview }
   'GET projects': { response: ProjectSummary[] }
   'GET projects/tools': { response: ReturnType<ProjectTools['catalog']> }
   'GET projects/:id/conversation-preferences': { response: ConversationPreference }

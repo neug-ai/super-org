@@ -125,8 +125,10 @@ function excerpt(text: string, offset = 0) {
   return (start ? '…' : '') + text.slice(start, end) + (text.length > end ? '…' : '')
 }
 
-export function recentProjectConversation(store: Store, scope: Scope, runId: string) {
-  return turns(store, scope, ` AND run.key != ? ORDER BY ${AT} DESC, run.rowid DESC LIMIT 5`, KV.projects.agentRun(runId))
+export function recentProjectConversation(store: Store, scope: Scope, runId: string, actorId?: string) {
+  const author = actorId ? ` AND ${MESSAGE} ->> '$.actorId' = ?` : ''
+  return turns(store, scope, ` AND run.key != ?${author} ORDER BY ${AT} DESC, run.rowid DESC LIMIT 5`,
+    KV.projects.agentRun(runId), ...(actorId ? [actorId] : []))
     .reverse().map(turn => ({ text: turn.text.slice(0, 2000), reply: turn.reply }))
 }
 

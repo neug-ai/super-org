@@ -17,6 +17,7 @@ export interface EffectPayloads {
     intent: 'ask' | 'apply' | 'progress'; conversationId?: string; replyTo?: string; managed?: boolean; notify: 'private' | 'auto' | 'group' }
   'message-compose': { id: string }
   'project-events': Record<string, never>
+  'team-message': { teamId: string; message: Omit<import('../sources/project-message.ts').ProjectMessage, 'projectId'> }
   'project-agent': { runId: string }
   'project-calendar': Record<string, never>
   'project-tracking': Record<string, never>

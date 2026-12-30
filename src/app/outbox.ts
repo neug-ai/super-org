@@ -15,6 +15,7 @@ export interface OutboxHost {
   paused(): boolean
   /** Fix transport correlations before delivery can race with another incoming event. */
   prepare?(message: OutboundMessage): OutboundMessage
+  refreshText?(message: OutboundMessage): string | undefined
   obsolete?(message: OutboundMessage): boolean
   /** Additional destinations for the same explicit reply, persisted atomically with independent retry receipts. */
   mirrors?(message: OutboundMessage): OutboundMessage[]
@@ -99,6 +100,14 @@ export class Outbox implements OutboxPort {
     if (receipt.ticketId && store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
     if (!sources.channelAllowed(receipt.channel)) { this.settle(receipt, 'channelIgnored'); return }
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
+    if (this.host.refreshText) {
+      const text = this.host.refreshText(receipt)
+      if (text === undefined) { this.settle(receipt, 'obsolete'); return }
+      if (text !== receipt.text) {
+        store.receipts.refreshText(id, text)
+        receipt.text = text
+      }
+    }
     const result = await sources.send(receipt, commands)
     if (result === 'waiting') throw new Later('The Source is not installed')
     if (typeof result === 'object') {

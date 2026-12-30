@@ -53,7 +53,8 @@ export const KV = {
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id'), robotPlanner: record<RobotPlannerId>('robot-planning-agent') },
   /** Project management and its team directory, independent of the execution Policy. */
-  projects: { project: family<Project>('project:'), member: family<Member>('project-member:'),
+  projects: { team: family<import('./app/projects.ts').ProjectTeam>('project-team:'),
+    project: family<Project>('project:'), member: family<Member>('project-member:'),
     workflow: record<ProjectWorkflowVersion>('project-workflow'),
     agentRun: family<ProjectAgentRun>('project-agent-run:'),
     calendarAttempt: family<CalendarAttempt>('project-calendar-attempt:'),

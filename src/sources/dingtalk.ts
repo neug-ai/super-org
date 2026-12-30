@@ -29,6 +29,8 @@ function enrollmentHelp(project?: DingTalkIntake['project']): string {
 export function dingTalkProjectIntake(projects: Projects, planning?: ProjectPlanning, intakeGroup?: string, agent?: ProjectAgent): DingTalkIntake {
   return { conversationId: intakeGroup, forConversation: group => {
     if (!planning) return
+    const team = projects.teamForGroup(group)
+    if (team && agent) return dingTalkProjects(group, team.sourceId, projects, planning, agent, team.id)
     const project = projects.forDingTalkGroup(group)
     if (project) return { ...dingTalkProjects(group, project.id, projects, planning, agent), project }
     if (group !== intakeGroup) return
@@ -48,7 +50,7 @@ export function dingTalkProjectIntake(projects: Projects, planning?: ProjectPlan
   } }
 }
 
-export function dingTalkProjects(conversationId: string, projectId: string, projects: Projects, planning: ProjectPlanning, agent?: ProjectAgent): DingTalkIntake {
+export function dingTalkProjects(conversationId: string, projectId: string, projects: Projects, planning: ProjectPlanning, agent?: ProjectAgent, teamId?: string): DingTalkIntake {
   const enrollFirst = '请先在项目群里 @ 我发送「登记项目成员」。'
   const evidence = (trigger: Trigger) => {
     const { corpId, name } = sender(trigger)
@@ -59,7 +61,7 @@ export function dingTalkProjects(conversationId: string, projectId: string, proj
     channel: trigger.channel, clarificationHint: meetingClarification })
   const manage = (trigger: Trigger) => {
     const { memberId } = evidence(trigger)
-    if (!memberId) return enrollFirst
+    if (!memberId) return teamId ? '请联系管理员加入团队名册。' : enrollFirst
     if (!trigger.channel || !agent) return '项目消息通道尚未就绪。'
     const { corpId } = sender(trigger)
     if (!corpId) return enrollFirst
@@ -75,18 +77,20 @@ export function dingTalkProjects(conversationId: string, projectId: string, proj
       replyToNativeMessageId: typeof trigger.meta.replyToMessageId === 'string' ? trigger.meta.replyToMessageId : undefined,
       ...(Array.isArray(quotedLinks) && quotedLinks.length && { quotedDocumentLinks: quotedLinks }),
       ...(attachments?.length && { attachments, ...(trigger.meta.attachmentOnly === true && { attachmentOnly: true as const }) }),
-    }, mentions)
+    }, mentions, teamId)
     return result.status === 'disabled' ? '项目消息处理已关闭，可在事件配置中开启。' :
       { text: '已收到，正在结合项目现状处理。', kind: 'acknowledgement' as const }
   }
   const enroll = (trigger: Trigger) => {
     const { corpId, name } = sender(trigger)
     if (!corpId) return
+    if (teamId) return evidence(trigger).memberId ? '你已在团队名册内。' : '请联系管理员加入团队名册。'
     const { projectName, added } = projects.addDingTalkSender(projectId, corpId, trigger.actor.id, name)
     return added ? `已加入「${projectName}」项目。` : `你已是「${projectName}」的项目成员。`
   }
   return {
     conversationId,
+    ...(teamId && { enrollmentHelp: '请联系本机管理员在团队名册中添加成员并绑定钉钉账号。' }),
     onSender: enroll,
     onStored: enroll,
     onMeeting: trigger => {
@@ -408,6 +412,7 @@ export function dingTalkTrigger(raw: unknown, context: SourceContext): {
 }
 type ProjectIntakeReply = string | { kind: 'acknowledgement'; text: string }
 export interface DingTalkIntake {
+  enrollmentHelp?: string
   conversationId?: string
   forConversation?: (conversationId: string) => DingTalkIntake | undefined
   project?: { id: string; repository: string | null }
@@ -449,7 +454,7 @@ export class DingTalk {
             && context.config('dingtalk') !== undefined
           const enrollment = textCommand && handlers?.onSender ? enrollmentIntent(trigger.text) : undefined
           const meeting = textCommand && handlers?.onMeeting && isMeetingMinutes(trigger.text)
-          const handle = enrollment === 'self' ? handlers?.onSender : enrollment === 'help' ? () => enrollmentHelp(handlers?.project)
+          const handle = enrollment === 'self' ? handlers?.onSender : enrollment === 'help' ? () => handlers?.enrollmentHelp ?? enrollmentHelp(handlers?.project)
             : meeting ? handlers?.onMeeting : undefined
           const discussion = context.config('dingtalk') !== undefined && !handle ? handlers?.discussion?.(trigger) : undefined
           if (enrollment) trigger.meta.projectEnrollment = true

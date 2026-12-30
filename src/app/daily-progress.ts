@@ -9,10 +9,11 @@ import { isProjectAgent } from './project-member.ts'
 import { taskReference } from './project-task-context.ts'
 import { effectiveProgress, Projects, type Project, type ProjectDetail, type TaskProgress } from './projects.ts'
 import type { Store } from './store.ts'
+import { teamDigest, teamMissing, teamReminder } from './team-progress.ts'
 import { previousWorkday, projectDate, trackingSlots } from './tracking-schedule.ts'
 
 const source = 'tracking'
-const Due = z.strictObject({ date: z.iso.date() })
+const Due = z.strictObject({ date: z.iso.date(), teamId: z.string().optional() })
 const definitions = {
   morning: dailyEvent('tracking.daily.digest.due', '按成员汇总上一工作日已记录的进展与卡点。'),
   evening: dailyEvent('tracking.daily.update.due', '提醒尚未更新当天完成情况的任务负责人。'),
@@ -85,9 +86,9 @@ export class DailyProgress {
     const date = projectDate(timeZone, at)
     if (date !== projectDate(timeZone, now)) return
     const type = definitions[slot].type
-    const id = key(type, project.id, date)
+    const id = key(type, project.teamId ?? project.id, date)
     if (!this.host.events.get(source, id)) this.host.events.publisher(source).publish({ id, type,
-      projectId: project.id, occurredAt: new Date(at).toISOString(), data: { date } })
+      projectId: project.id, occurredAt: new Date(at).toISOString(), data: { date, ...(project.teamId && { teamId: project.teamId }) } })
   }
 
   private valid(project: Project, slot: Slot, event: ProjectEvent): boolean {
@@ -95,7 +96,7 @@ export class DailyProgress {
     const cursor = this.host.store.get(cursors[slot](project.id))
     const now = this.host.now()
     const at = Date.parse(event.occurredAt!)
-    if (!timing || !cursor || at < cursor.since || at > now ||
+    if (Due.parse(event.data).teamId !== project.teamId || !timing || !cursor || at < cursor.since || at > now ||
       !this.host.events.settings(source, event.type).enabled || projectDate(timing.timeZone, now) !== Due.parse(event.data).date) return false
     const evening = schedule(project, 'evening')
     return slot === 'evening' || !evening || trackingSlots(evening, now).latest < at
@@ -116,11 +117,12 @@ export class DailyProgress {
     const overlap = 30 * 60_000
     const slot = now - latest <= overlap ? latest : next - now <= overlap ? next : undefined
     return slot !== undefined && slot >= cursor.since && projectDate(evening.timeZone, slot) === date
-      && this.waiting(project, date).some(member => member.id === memberId)
+      && (project.teamId ? teamMissing(this.active(project.teamId), date, evening.timeZone, this.host.store, now).has(memberId)
+        : this.waiting(project, date).some(member => member.id === memberId))
   }
 
   private digest(project: ProjectDetail, date: string): string[] {
-    const updates = dailyReports(project, date)
+    const updates = dailyReports(project, date).filter(({ entry }) => entry.teamVisible !== false)
     const owners = new Set(workdayTasks(project, date).map(task => task.ownerId))
     const members = project.members.flatMap(member => {
       const lines = updates.filter(({ entry }) => subject(entry) === member.id)
@@ -142,11 +144,61 @@ export class DailyProgress {
     return messages
   }
 
+  private active(teamId: string) {
+    return this.projects.teamProjects(teamId).filter(p => p.status === 'active')
+  }
+
+  private sendTeam(project: ProjectDetail, date: string, slot: Slot, event: ProjectEvent) {
+    const teamId = project.teamId!
+    const members = this.active(teamId)
+    const zone = project.dailyProgress!.timeZone
+    const origin = { projectId: project.id, eventId: event.id }
+    if (slot === 'morning') {
+      const channel = this.host.channels.forNotice(project)
+      if (!channel) return { status: 'ignored' as const, reason: '团队群不可用。' }
+      const pages = teamDigest(members, previousWorkday(date), zone, project.teamName!, date)
+      pages.forEach((text, page) => this.host.notify({ id: key(event.id, String(page)), kind: 'notice', text, origin,
+        channel: { ...channel, address: { ...channel.address, dailyProgressSlot: slot, teamId, teamPage: String(page) } } }))
+    } else {
+      for (const [id, items] of teamMissing(members, date, zone, this.host.store, this.host.now())) {
+        const member = project.members.find(m => m.id === id)
+        if (!member || isProjectAgent(member)) continue
+        const channel = this.host.channels.target(project, member, 'dingtalk')
+        if (!channel?.address.mentionUserId) continue
+        const address = { ...channel.address, teamId, dailyProgressSlot: slot, dailyUpdateMemberId: id, projectRecipientId: id,
+          projectNotice: 'true', mentionUserName: member.name, teamTasks: JSON.stringify(items.map(t => t.taskId)) }
+        this.host.notify({ id: key(event.id, id), kind: 'notice', channel: { ...channel, address }, origin,
+          mentions: [{ memberId: id, userId: channel.address.mentionUserId, name: member.name }],
+          text: teamReminder(member.name, date, items) })
+      }
+    }
+    return { status: 'applied' as const, reason: '团队统一汇总和提醒已检查。' }
+  }
+
+  /** Recheck the exact queued slots before sending. Persist revised text so quoted ordinals stay stable. */
+  refreshText(message: OutboundMessage): string | undefined {
+    const { dailyProgressSlot: slot, teamId, dailyUpdateMemberId, teamPage, teamTasks } = message.channel.address
+    if (!slot || !teamId) return message.text
+    const event = message.origin?.eventId && this.host.events.get(source, message.origin.eventId)
+    const team = this.projects.team(teamId)
+    if (!event || !team?.dailyProgress || team.dingTalkGroup !== message.channel.address.conversationId) return
+    const { date } = Due.parse(event.data)
+    const projects = this.active(teamId)
+    const zone = team.dailyProgress.timeZone
+    if (slot === 'morning') return teamDigest(projects, previousWorkday(date), zone, team.name, date)[Number(teamPage)]
+    const member = dailyUpdateMemberId && this.host.store.get(KV.projects.member(dailyUpdateMemberId))
+    if (!member || !team.memberIds.includes(member.id) || !teamTasks) return
+    const ids: string[] = JSON.parse(teamTasks)
+    const items = teamMissing(projects, date, zone, this.host.store, this.host.now()).get(member.id)?.filter(i => ids.includes(i.taskId))
+    return items?.length ? teamReminder(member.name, date, items) : undefined
+  }
+
   private send(slot: Slot, event: ProjectEvent): { status: 'applied' | 'ignored'; reason: string } {
     const saved = event.projectId && this.host.store.get(KV.projects.project(event.projectId))
     if (!saved || !this.valid(saved, slot, event)) return { status: 'ignored', reason: '项目或本次提醒时段已变更。' }
     const project = this.projects.detail(saved.id)
     const { date } = Due.parse(event.data)
+    if (project.teamId) return this.sendTeam(project, date, slot, event)
     const notice = (message: OutboundMessage) => this.host.notify({ ...message,
       channel: { ...message.channel, address: { ...message.channel.address, dailyProgressSlot: slot } }, origin: { projectId: project.id, eventId: event.id } })
     if (slot === 'morning') {
@@ -180,6 +232,7 @@ export class DailyProgress {
     const event = this.host.events.get(source, eventId)
     const saved = this.host.store.get(KV.projects.project(projectId))
     if (event?.type !== definitions[slot].type || !saved || !this.valid(saved, slot, event)) return true
+    if (saved.teamId) return message.channel.address.teamId !== saved.teamId || !this.refreshText(message)
     const memberId = message.channel.address.dailyUpdateMemberId
     if (!memberId) return slot === 'evening'
     return !this.waiting(this.projects.detail(projectId), Due.parse(event.data).date).some(member => member.id === memberId)

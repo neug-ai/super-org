@@ -7,7 +7,10 @@ import { effectiveProgress, type TaskProgress } from './projects.ts'
 import type { Store } from './store.ts'
 
 export const progressNoticeId = (operationId: string) => 'member-progress-' + operationId
-export interface ProgressNotice { progressId: string; started: boolean }
+export interface ProgressNotice {
+  progressId: string; started: boolean
+  team?: { id: string; memberIds: string[]; sync: boolean }
+}
 const share = ['started', 'milestone', 'blocked', 'resolved', 'help'] as const
 const decision = z.strictObject({
   reason: z.enum([...share, 'routine', 'plan', 'duplicate', 'private']),
@@ -26,11 +29,13 @@ function context(store: Store, channels: ProjectChannels, message: OutboundMessa
   const project = store.get(KV.projects.project(origin.projectId))
   const task = project?.tasks.find(t => t.id === origin.taskId)
   if (!project || !['active', 'planning'].includes(project.status) || !task || !['todo', 'in-progress'].includes(task.status)) return
+  if (project.teamId !== notice.team?.id || notice.team &&
+    JSON.stringify(project.memberIds) !== JSON.stringify(notice.team.memberIds)) return
   const entries = effectiveProgress(task.progress)
   const index = entries.findIndex(e => e.id === notice.progressId)
   const entry = entries[index]
   if (!entry?.actorId || entry.actorId !== task.ownerId || !project.memberIds.includes(entry.actorId)) return
-  return { task, entry, earlier: entries.slice(0, index) }
+  return { project, task, entry, earlier: entries.slice(0, index) }
 }
 
 /** Only summaries already rendered for this task and group are evidence of a previous announcement. */
@@ -67,7 +72,8 @@ export async function decideProgressNotice(store: Store, channels: ProjectChanne
     if (reason === 'started' && !notice.started) return { reason: 'routine' }
     if (!publicSummary || /@|:\/\/|(?:^|\s)[/~\\]|[A-Za-z]:\\|(?:token|password|secret|密钥|密码)\s*[:=：]|[\w-]{32,}/iu.test(publicSummary))
       return { reason: 'assessment_failed' }
-    return { reason, text: ['「' + task.title + '」进展同步 · ' + entry.author, publicSummary,
+    const label = latest.project.teamId ? '【' + latest.project.name + '】' : ''
+    return { reason, text: [label + '「' + task.title + '」进展同步 · ' + entry.author, publicSummary,
       '〔任务 ' + task.id.slice(0, 8) + '〕'].join('\n\n') }
   } catch {
     signal.throwIfAborted()

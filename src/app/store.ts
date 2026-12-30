@@ -331,6 +331,9 @@ export class Store implements Repositories {
       const receipt: Receipt = { ...message, status: 'pending', ...(composing && { composing: true }) }
       return Number(this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
     },
+    refreshText: (id: string, text: string) => {
+      this.db.prepare(`UPDATE outbox SET value=json_set(value,'$.text',?) WHERE id=? AND value->>'$.status'='pending'`).run(text, id)
+    },
     /** Fill the reserved position without changing its rowid or admitting another destination. */
     render: (message: OutboundMessage): void => {
       const result = this.db.prepare(`UPDATE outbox SET value = ? WHERE id = ? AND value ->> '$.composing' = 1

@@ -20,6 +20,20 @@ export function mentions(input: string, label: string) {
   return false
 }
 
+// Consume the longest project name at each occurrence. Both names still match when
+// mentioned separately, including names such as "engine" and "llm-engine".
+export function namedProjects<T extends { name: string }>(text: string, projects: T[]): T[] {
+  let remaining = normalize(text)
+  const matches: T[] = []
+  const names = [...new Set(projects.map(p => normalize(p.name)))].sort((a, b) => b.length - a.length)
+  for (const name of names) {
+    if (!name || !mentions(remaining, name)) continue
+    matches.push(...projects.filter(p => normalize(p.name) === name))
+    remaining = remaining.replaceAll(name, ' ')
+  }
+  return matches
+}
+
 /** Resolve only inside the grant. Never put descriptions, progress, other owners or group addresses into routing context. */
 export async function routeMemberMessage(planner: ProjectPlanner, projects: Project[], memberId: string,
   input: { text: string; projectName?: string; taskId?: string; managed?: boolean }, signal: AbortSignal, senderName?: string) {
@@ -28,7 +42,7 @@ export async function routeMemberMessage(planner: ProjectPlanner, projects: Proj
     tasks: p.tasks.filter(task => task.ownerId === memberId || (input.managed && task.id === input.taskId)).map(({ id, title }) => ({ id, title })) }))
   const named = input.projectName
     ? catalog.filter(p => normalize(p.name) === normalize(input.projectName!))
-    : catalog.filter(p => mentions(text, p.name))
+    : namedProjects(text, catalog)
   if (input.projectName && !named.length || !input.projectName && named.length > 1) return
   const matches = input.taskId
     ? catalog.filter(p => p.tasks.some(t => t.id === input.taskId))
